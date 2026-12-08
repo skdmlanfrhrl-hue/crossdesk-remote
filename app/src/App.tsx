@@ -12,6 +12,13 @@ import type {
 import './App.css';
 
 const SAVED_PCS_KEY = 'crossdesk_saved_pcs_v1';
+const SIGNALING_URL_KEY = 'crossdesk_signaling_url_v1';
+
+function loadSignalingUrl(): string {
+  const saved = localStorage.getItem(SIGNALING_URL_KEY);
+  if (saved && saved.trim()) return saved;
+  return import.meta.env.VITE_SIGNALING_URL || 'ws://localhost:8787';
+}
 
 function loadSavedPcs(): SavedPc[] {
   try {
@@ -43,7 +50,7 @@ export function App() {
   const [lanPinInput, setLanPinInput] = useState('');
   const [rememberDevice, setRememberDevice] = useState(true);
 
-  const [signalingUrl, setSignalingUrl] = useState('ws://localhost:8787');
+  const [signalingUrl, setSignalingUrl] = useState<string>(() => loadSignalingUrl());
   const [wanConnected, setWanConnected] = useState(false);
   const [targetIdInput, setTargetIdInput] = useState('');
   const [wanPinInput, setWanPinInput] = useState('');
@@ -82,7 +89,15 @@ export function App() {
         const perms = await invoke<PermissionStatus>('check_permissions');
         setPermissions(perms);
         await refreshTrustedClients();
-        wanClientRef.current = new WanSignalingClient(info);
+        const client = new WanSignalingClient(info);
+        wanClientRef.current = client;
+        client.connect(
+          loadSignalingUrl(),
+          (connected) => setWanConnected(connected),
+          (fromId, fromName, accept, reject) => {
+            setIncomingRequest({ fromId, fromName, accept, reject });
+          },
+        );
       } catch (e) {
         try {
           const fallback = await refreshDeviceInfo();
@@ -163,11 +178,12 @@ export function App() {
 
   const connectWanSignaling = () => {
     if (!device) return;
+    localStorage.setItem(SIGNALING_URL_KEY, signalingUrl.trim());
     if (!wanClientRef.current) {
       wanClientRef.current = new WanSignalingClient(device);
     }
     wanClientRef.current.connect(
-      signalingUrl,
+      signalingUrl.trim(),
       (connected) => setWanConnected(connected),
       (fromId, fromName, accept, reject) => {
         setIncomingRequest({ fromId, fromName, accept, reject });

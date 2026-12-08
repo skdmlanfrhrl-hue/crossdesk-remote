@@ -1,3 +1,4 @@
+import http from 'node:http';
 import { WebSocketServer, WebSocket } from 'ws';
 
 interface RegisteredDevice {
@@ -9,13 +10,24 @@ interface RegisteredDevice {
 
 type SignalMessage =
   | { type: 'register'; deviceId: string; deviceName: string; os: string }
-  | { type: 'connect-request'; targetId: string; fromId: string; fromName: string }
+  | { type: 'connect-request'; targetId: string; fromId: string; fromName: string; trustToken?: string }
   | { type: 'signal'; targetId: string; fromId: string; payload: unknown }
   | { type: 'ping' };
 
 const PORT = Number(process.env.PORT ?? 8787);
-const wss = new WebSocketServer({ port: PORT });
 const devices = new Map<string, RegisteredDevice>();
+
+const server = http.createServer((req, res) => {
+  if (req.url === '/' || req.url === '/health') {
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ ok: true, onlineDevices: devices.size }));
+    return;
+  }
+  res.writeHead(404);
+  res.end();
+});
+
+const wss = new WebSocketServer({ server });
 
 function sendJson(ws: WebSocket, data: unknown) {
   if (ws.readyState === WebSocket.OPEN) {
@@ -80,4 +92,6 @@ wss.on('connection', (ws) => {
   });
 });
 
-console.log(`[CrossDesk Signaling] Listening on ws://0.0.0.0:${PORT}`);
+server.listen(PORT, '0.0.0.0', () => {
+  console.log(`[CrossDesk Signaling] Listening on http://0.0.0.0:${PORT}`);
+});

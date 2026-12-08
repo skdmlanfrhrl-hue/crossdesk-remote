@@ -1,0 +1,9 @@
+services:
+  - type: web
+    name: crossdesk-signaling
+    runtime: node
+    rootDir: signaling-server
+    plan: free
+    buildCommand: npm ci && npm run build
+    startCommand: node dist/server.js
+    healthCheckPath: /health
