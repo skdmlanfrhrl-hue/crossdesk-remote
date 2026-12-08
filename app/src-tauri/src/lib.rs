@@ -1,0 +1,236 @@
+mod host_server;
+mod lan_discovery;
+mod os_bridge;
+mod protocol;
+mod trusted_store;
+
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use rand::RngExt;
+use tauri::{Manager, State};
+
+use crate::host_server::{start_host_server, HostControl};
+use crate::lan_discovery::LanDiscovery;
+use crate::os_bridge::{
+    check_permissions as os_check_permissions, current_os_name, get_clipboard_text,
+    set_clipboard_text,
+};
+use crate::protocol::{DeviceInfo, PeerInfo, PermissionStatus};
+use crate::trusted_store::{TrustedClientView, TrustedStore};
+
+const DEFAULT_HOST_PORT: u16 = 47832;
+
+struct AppState {
+    device_id: String,
+    device_name: String,
+    lan_ip: String,
+    pin: Arc<Mutex<String>>,
+    host_port: Arc<Mutex<u16>>,
+    host_control: Arc<Mutex<Option<Arc<HostControl>>>>,
+    lan_discovery: Arc<LanDiscovery>,
+    trusted_store: Arc<TrustedStore>,
+}
+
+fn generate_pin() -> String {
+    let mut rng = rand::rng();
+    format!("{:06}", rng.random_range(100000..=999999))
+}
+
+fn load_or_create_device_id(app_dir: &PathBuf) -> String {
+    let id_path = app_dir.join("device_id.txt");
+    if let Ok(existing) = fs::read_to_string(&id_path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let mut rng = rand::rng();
+    let new_id = format!(
+        "{:03}-{:03}-{:03}",
+        rng.random_range(100..=999),
+        rng.random_range(100..=999),
+        rng.random_range(100..=999)
+    );
+    let _ = fs::create_dir_all(app_dir);
+    let _ = fs::write(&id_path, &new_id);
+    new_id
+}
+
+fn detect_device_name() -> String {
+    std::env::var("COMPUTERNAME")
+        .or_else(|_| std::env::var("HOSTNAME"))
+        .unwrap_or_else(|_| format!("CrossDesk-{}", current_os_name()))
+}
+
+fn detect_lan_ip() -> String {
+    local_ip_address::local_ip()
+        .map(|ip| ip.to_string())
+        .unwrap_or_else(|_| "127.0.0.1".to_string())
+}
+
+#[tauri::command]
+fn get_device_info(state: State<'_, AppState>) -> DeviceInfo {
+    let pin = state.pin.lock().map(|g| g.clone()).unwrap_or_default();
+    let host_port = state.host_port.lock().map(|g| *g).unwrap_or(DEFAULT_HOST_PORT);
+    let host_running = state
+        .host_control
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| c.is_running()))
+        .unwrap_or(false);
+
+    DeviceInfo {
+        device_id: state.device_id.clone(),
+        device_name: state.device_name.clone(),
+        os: current_os_name().to_string(),
+        lan_ip: state.lan_ip.clone(),
+        host_port,
+        pin,
+        host_running,
+    }
+}
+
+#[tauri::command]
+fn regenerate_pin(state: State<'_, AppState>) -> String {
+    let new_pin = generate_pin();
+    if let Ok(mut guard) = state.pin.lock() {
+        *guard = new_pin.clone();
+    }
+    new_pin
+}
+
+#[tauri::command]
+fn check_permissions() -> PermissionStatus {
+    os_check_permissions()
+}
+
+#[tauri::command]
+async fn start_host(state: State<'_, AppState>) -> Result<DeviceInfo, String> {
+    let already_running = {
+        let guard = state.host_control.lock().map_err(|_| "Lock error".to_string())?;
+        guard.as_ref().map(|c| c.is_running()).unwrap_or(false)
+    };
+    if already_running {
+        return Ok(get_device_info(state));
+    }
+
+    let (bound_port, control) = start_host_server(
+        DEFAULT_HOST_PORT,
+        state.device_id.clone(),
+        state.device_name.clone(),
+        Arc::clone(&state.pin),
+        Arc::clone(&state.trusted_store),
+    )
+    .await?;
+
+    if let Ok(mut port_guard) = state.host_port.lock() {
+        *port_guard = bound_port;
+    }
+    if let Ok(mut ctrl_guard) = state.host_control.lock() {
+        *ctrl_guard = Some(control);
+    }
+
+    let _ = state.lan_discovery.advertise(
+        &state.device_name,
+        current_os_name(),
+        &state.lan_ip,
+        bound_port,
+    );
+
+    Ok(get_device_info(state))
+}
+
+#[tauri::command]
+fn stop_host(state: State<'_, AppState>) -> DeviceInfo {
+    if let Ok(mut guard) = state.host_control.lock() {
+        if let Some(ctrl) = guard.take() {
+            ctrl.stop();
+        }
+    }
+    state.lan_discovery.unadvertise();
+    get_device_info(state)
+}
+
+#[tauri::command]
+fn get_lan_peers(state: State<'_, AppState>) -> Vec<PeerInfo> {
+    state.lan_discovery.list_peers()
+}
+
+#[tauri::command]
+fn list_trusted_clients(state: State<'_, AppState>) -> Vec<TrustedClientView> {
+    state.trusted_store.list_views()
+}
+
+#[tauri::command]
+fn remove_trusted_client(state: State<'_, AppState>, device_id: String) -> Vec<TrustedClientView> {
+    state.trusted_store.remove(&device_id);
+    state.trusted_store.list_views()
+}
+
+#[tauri::command]
+fn verify_trusted_client(
+    state: State<'_, AppState>,
+    device_id: String,
+    trust_token: String,
+) -> bool {
+    state.trusted_store.verify(&device_id, &trust_token)
+}
+
+#[tauri::command]
+fn get_clipboard() -> Result<String, String> {
+    get_clipboard_text()
+}
+
+#[tauri::command]
+fn set_clipboard(text: String) -> Result<(), String> {
+    set_clipboard_text(&text)
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .setup(|app| {
+            let app_dir = app
+                .path()
+                .app_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("crossdesk"));
+            let device_id = load_or_create_device_id(&app_dir);
+            let device_name = detect_device_name();
+            let lan_ip = detect_lan_ip();
+            let lan_discovery = Arc::new(
+                LanDiscovery::new(device_id.clone())
+                    .expect("Failed to initialize LAN mDNS discovery"),
+            );
+            let trusted_store = Arc::new(TrustedStore::load(app_dir.join("trusted_clients.json")));
+
+            app.manage(AppState {
+                device_id,
+                device_name,
+                lan_ip,
+                pin: Arc::new(Mutex::new(generate_pin())),
+                host_port: Arc::new(Mutex::new(DEFAULT_HOST_PORT)),
+                host_control: Arc::new(Mutex::new(None)),
+                lan_discovery,
+                trusted_store,
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_device_info,
+            regenerate_pin,
+            check_permissions,
+            start_host,
+            stop_host,
+            get_lan_peers,
+            list_trusted_clients,
+            remove_trusted_client,
+            verify_trusted_client,
+            get_clipboard,
+            set_clipboard,
+        ])
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
+}

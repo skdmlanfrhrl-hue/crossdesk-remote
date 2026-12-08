@@ -1,0 +1,12 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+target/
+app/src-tauri/target/
+app/dist/
+signaling-server/dist/
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+*.log
