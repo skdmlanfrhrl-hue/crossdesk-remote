@@ -155,6 +155,7 @@ export class WanSignalingClient {
     signalingUrl: string,
     onStateChange: (connected: boolean) => void,
     onIncomingRequest: (fromId: string, fromName: string, accept: () => void, reject: () => void) => void,
+    onStatusList?: (statuses: Record<string, boolean>) => void,
   ) {
     this.disconnect();
     this.manualDisconnect = false;
@@ -166,7 +167,7 @@ export class WanSignalingClient {
       this.reconnectTimer = window.setTimeout(() => {
         this.reconnectTimer = null;
         if (!this.manualDisconnect) {
-          this.connect(signalingUrl, onStateChange, onIncomingRequest);
+          this.connect(signalingUrl, onStateChange, onIncomingRequest, onStatusList);
         }
       }, 5000);
     };
@@ -232,6 +233,8 @@ export class WanSignalingClient {
         await this.hostPc.addIceCandidate(msg.payload.candidate).catch(() => {});
       } else if (msg.type === 'wol-relay' && msg.macAddress) {
         await invoke('send_wol', { macAddress: msg.macAddress }).catch(() => {});
+      } else if (msg.type === 'status-list' && msg.statuses && onStatusList) {
+        onStatusList(msg.statuses as Record<string, boolean>);
       }
     };
 
@@ -444,6 +447,12 @@ export class WanSignalingClient {
         }),
       );
     });
+  }
+
+  requestStatus(deviceIds: string[]) {
+    if (this.ws && this.ws.readyState === WebSocket.OPEN && deviceIds.length > 0) {
+      this.ws.send(JSON.stringify({ type: 'check-status', deviceIds }));
+    }
   }
 
   sendWolRelay(targetId: string, macAddress: string, trustToken?: string): boolean {

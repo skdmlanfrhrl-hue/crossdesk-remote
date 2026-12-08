@@ -5,6 +5,8 @@ import {
   enable as enableAutostart,
   isEnabled as isAutostartEnabled,
 } from '@tauri-apps/plugin-autostart';
+import { relaunch } from '@tauri-apps/plugin-process';
+import { check as checkUpdate } from '@tauri-apps/plugin-updater';
 import { connectLanDirect, WanSignalingClient } from './network';
 import type {
   ActiveSession,
@@ -58,6 +60,7 @@ export function App() {
 
   const [signalingUrl, setSignalingUrl] = useState<string>(() => loadSignalingUrl());
   const [wanConnected, setWanConnected] = useState(false);
+  const [wanStatuses, setWanStatuses] = useState<Record<string, boolean>>({});
   const [targetIdInput, setTargetIdInput] = useState('');
   const [wanPinInput, setWanPinInput] = useState('');
 
@@ -76,6 +79,32 @@ export function App() {
 
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wanClientRef = useRef<WanSignalingClient | null>(null);
+  const savedPcsRef = useRef<SavedPc[]>(savedPcs);
+
+  useEffect(() => {
+    savedPcsRef.current = savedPcs;
+    if (wanConnected && savedPcs.length > 0) {
+      wanClientRef.current?.requestStatus(savedPcs.map((p) => p.deviceId));
+    }
+  }, [savedPcs, wanConnected]);
+
+  const checkAndApplyUpdate = async (manual = false) => {
+    try {
+      if (manual) setStatusText('업데이트 확인 중...');
+      const update = await checkUpdate();
+      if (update) {
+        setStatusText(`새 버전(v${update.version}) 다운로드 및 업데이트 중...`);
+        await update.downloadAndInstall();
+        await relaunch();
+      } else if (manual) {
+        setStatusText('현재 최신 버전입니다.');
+      }
+    } catch (e) {
+      if (manual) {
+        setErrorText(`업데이트 확인 실패: ${String(e)}`);
+      }
+    }
+  };
 
   const refreshDeviceInfo = async () => {
     const info = await invoke<DeviceInfo>('get_device_info');
@@ -102,11 +131,18 @@ export function App() {
         wanClientRef.current = client;
         client.connect(
           loadSignalingUrl(),
-          (connected) => setWanConnected(connected),
+          (connected) => {
+            setWanConnected(connected);
+            if (connected) {
+              client.requestStatus(savedPcsRef.current.map((p) => p.deviceId));
+            }
+          },
           (fromId, fromName, accept, reject) => {
             setIncomingRequest({ fromId, fromName, accept, reject });
           },
+          (statuses) => setWanStatuses(statuses),
         );
+        void checkAndApplyUpdate(false);
       } catch (e) {
         try {
           const fallback = await refreshDeviceInfo();
@@ -123,10 +159,14 @@ export function App() {
         const peers = await invoke<PeerInfo[]>('get_lan_peers');
         setLanPeers(peers);
         await refreshTrustedClients();
+        const ids = savedPcsRef.current.map((p) => p.deviceId);
+        if (ids.length > 0) {
+          wanClientRef.current?.requestStatus(ids);
+        }
       } catch {
         // ignore polling error
       }
-    }, 2500);
+    }, 3000);
 
     return () => {
       if (timer) clearInterval(timer);
@@ -231,10 +271,16 @@ export function App() {
     }
     wanClientRef.current.connect(
       signalingUrl.trim(),
-      (connected) => setWanConnected(connected),
+      (connected) => {
+        setWanConnected(connected);
+        if (connected) {
+          wanClientRef.current?.requestStatus(savedPcsRef.current.map((p) => p.deviceId));
+        }
+      },
       (fromId, fromName, accept, reject) => {
         setIncomingRequest({ fromId, fromName, accept, reject });
       },
+      (statuses) => setWanStatuses(statuses),
     );
   };
 
@@ -489,7 +535,10 @@ export function App() {
           <h1>CrossDesk</h1>
           <p className="muted">macOS ↔ Windows 양방향 원격 제어 (LAN 직접 연결 + WAN P2P/Relay)</p>
         </div>
-        {statusText && <span className="status-pill">{statusText}</span>}
+        <div className="row-gap">
+          {statusText && <span className="status-pill">{statusText}</span>}
+          <button onClick={() => checkAndApplyUpdate(true)}>업데이트 확인</button>
+        </div>
       </header>
 
       {errorText && <div className="alert-error">{errorText}</div>}
@@ -542,14 +591,23 @@ export function App() {
             <div className="saved-grid">
               {savedPcs.map((pc) => {
                 const isLanOnline = lanPeers.some((p) => p.deviceId === pc.deviceId);
+                const isWanOnline = Boolean(wanStatuses[pc.deviceId]);
+                const badgeClass = isLanOnline
+                  ? 'badge-lan'
+                  : isWanOnline
+                    ? 'badge-wan'
+                    : 'badge-offline';
+                const badgeLabel = isLanOnline
+                  ? '🟢 온라인 (같은 Wi-Fi)'
+                  : isWanOnline
+                    ? '🔵 온라인 (외부망)'
+                    : '⚫ 오프라인';
                 return (
                   <div key={pc.deviceId} className="saved-card">
                     <div>
                       <div className="row-gap">
                         <strong>{pc.deviceName}</strong>
-                        <span className={`badge ${isLanOnline ? 'badge-lan' : 'badge-wan'}`}>
-                          {isLanOnline ? '같은 Wi-Fi' : '외부망/대기'}
-                        </span>
+                        <span className={`badge ${badgeClass}`}>{badgeLabel}</span>
                       </div>
                       <div className="muted mono">
                         {pc.os} · {pc.deviceId}

@@ -10,6 +10,7 @@ interface RegisteredDevice {
 
 type SignalMessage =
   | { type: 'register'; deviceId: string; deviceName: string; os: string }
+  | { type: 'check-status'; deviceIds: string[] }
   | { type: 'connect-request'; targetId: string; fromId: string; fromName: string; trustToken?: string }
   | { type: 'signal'; targetId: string; fromId: string; payload: unknown }
   | { type: 'wol-relay'; targetId: string; fromId: string; macAddress: string; trustToken?: string }
@@ -66,6 +67,15 @@ wss.on('connection', (ws) => {
         ws,
       });
       sendJson(ws, { type: 'registered', deviceId: msg.deviceId });
+      return;
+    }
+
+    if (msg.type === 'check-status') {
+      const statuses: Record<string, boolean> = {};
+      for (const id of msg.deviceIds || []) {
+        statuses[id] = devices.has(id);
+      }
+      sendJson(ws, { type: 'status-list', statuses });
       return;
     }
 

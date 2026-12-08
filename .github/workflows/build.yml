@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-tauri:
     strategy:
@@ -38,9 +41,19 @@ jobs:
         working-directory: app
         run: npm ci
 
-      - name: Build Tauri bundle
-        working-directory: app
-        run: npm run tauri build
+      - name: Build and publish Tauri release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+        with:
+          projectPath: app
+          tagName: v__VERSION__
+          releaseName: CrossDesk v__VERSION__
+          releaseBody: CrossDesk macOS / Windows auto-update release
+          releaseDraft: false
+          prerelease: false
+          includeUpdaterJson: true
 
       - name: Upload installer artifacts
         uses: actions/upload-artifact@v4
