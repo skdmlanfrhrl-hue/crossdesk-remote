@@ -82,7 +82,7 @@ pub fn capture_primary_screen_jpeg(max_width: u32, quality: u8) -> Result<(Vec<u
     let rgb_img = DynamicImage::ImageRgba8(rgba).to_rgb8();
     let resized = if orig_w > max_width {
         let target_h = ((orig_h as f64) * (max_width as f64 / orig_w as f64)).round() as u32;
-        image::imageops::resize(&rgb_img, max_width, target_h.max(1), FilterType::Triangle)
+        image::imageops::resize(&rgb_img, max_width, target_h.max(1), FilterType::CatmullRom)
     } else {
         rgb_img
     };
@@ -175,7 +175,9 @@ impl InputInjector {
             ClientMessage::ClipboardSet { text } => {
                 let _ = set_clipboard_text(text);
             }
-            ClientMessage::Auth { .. } | ClientMessage::Ping => {}
+            ClientMessage::Auth { .. }
+            | ClientMessage::Ping
+            | ClientMessage::SetQuality { .. } => {}
         }
     }
 }

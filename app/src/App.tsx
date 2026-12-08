@@ -59,6 +59,7 @@ export function App() {
   const [statusText, setStatusText] = useState('');
   const [errorText, setErrorText] = useState('');
   const [mapCmdToCtrl, setMapCmdToCtrl] = useState(true);
+  const [qualityPreset, setQualityPreset] = useState<'standard' | 'high' | 'ultra'>('high');
   const [incomingRequest, setIncomingRequest] = useState<{
     fromId: string;
     fromName: string;
@@ -353,6 +354,25 @@ export function App() {
             <span className="muted">({session.remoteOs})</span>
           </div>
           <div className="viewer-actions">
+            <select
+              className="quality-select"
+              value={qualityPreset}
+              onChange={(e) => {
+                const val = e.target.value as 'standard' | 'high' | 'ultra';
+                setQualityPreset(val);
+                const cfg =
+                  val === 'ultra'
+                    ? { maxWidth: 3840, quality: 92 }
+                    : val === 'standard'
+                      ? { maxWidth: 1600, quality: 72 }
+                      : { maxWidth: 2240, quality: 85 };
+                session.sendControl({ type: 'set-quality', ...cfg });
+              }}
+            >
+              <option value="standard">화질: 표준 (빠름)</option>
+              <option value="high">화질: 고화질 (기본)</option>
+              <option value="ultra">화질: 원본 (선명)</option>
+            </select>
             <label className="toggle-label">
               <input
                 type="checkbox"

@@ -83,6 +83,11 @@ pub enum ClientMessage {
     ClipboardSet {
         text: String,
     },
+    SetQuality {
+        #[serde(rename = "maxWidth")]
+        max_width: u32,
+        quality: u8,
+    },
     Ping,
 }
 

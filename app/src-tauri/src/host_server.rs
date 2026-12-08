@@ -1,5 +1,5 @@
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -180,16 +180,22 @@ async fn handle_client(
     // Outbound channel for frames & control messages
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(8);
     let session_active = Arc::new(AtomicBool::new(true));
+    let stream_max_width = Arc::new(AtomicU32::new(2240));
+    let stream_quality = Arc::new(AtomicU8::new(85));
 
     // Screen capture loop (~24 FPS)
     let capture_active = Arc::clone(&session_active);
     let capture_host_running = Arc::clone(&host_running);
+    let capture_max_w = Arc::clone(&stream_max_width);
+    let capture_quality = Arc::clone(&stream_quality);
     let frame_tx = out_tx.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(42));
         while capture_active.load(Ordering::SeqCst) && capture_host_running.load(Ordering::SeqCst) {
             interval.tick().await;
-            let res = tokio::task::spawn_blocking(|| capture_primary_screen_jpeg(1440, 68)).await;
+            let mw = capture_max_w.load(Ordering::Relaxed);
+            let q = capture_quality.load(Ordering::Relaxed);
+            let res = tokio::task::spawn_blocking(move || capture_primary_screen_jpeg(mw, q)).await;
             if let Ok(Ok((jpeg, _, _))) = res {
                 if frame_tx.try_send(Message::Binary(jpeg.into())).is_err() {
                     // Drop frame if client is backpressured to keep latency low
@@ -225,6 +231,10 @@ async fn handle_client(
                         ClientMessage::Ping => {
                             let pong = serde_json::to_string(&HostMessage::Pong).unwrap_or_default();
                             let _ = out_tx.try_send(Message::Text(pong.into()));
+                        }
+                        ClientMessage::SetQuality { max_width, quality } => {
+                            stream_max_width.store(max_width.clamp(800, 3840), Ordering::Relaxed);
+                            stream_quality.store(quality.clamp(40, 95), Ordering::Relaxed);
                         }
                         other => {
                             let _ = input_tx.send(other);

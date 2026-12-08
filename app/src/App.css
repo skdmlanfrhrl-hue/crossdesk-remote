@@ -286,3 +286,12 @@ button:disabled {
   font-size: 13px;
 }
 
+.quality-select {
+  background: #1e293b;
+  color: #f8fafc;
+  border: 1px solid #334155;
+  padding: 6px 10px;
+  border-radius: 8px;
+  font-size: 13px;
+}
+
