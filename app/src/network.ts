@@ -168,10 +168,32 @@ export function connectLanDirect(
   });
 }
 
+function bufToBase64(buffer: ArrayBuffer): string {
+  const bytes = new Uint8Array(buffer);
+  let binary = '';
+  const chunkSize = 0x8000;
+  for (let i = 0; i < bytes.length; i += chunkSize) {
+    binary += String.fromCharCode(...bytes.subarray(i, i + chunkSize));
+  }
+  return btoa(binary);
+}
+
+function base64ToBuf(base64: string): ArrayBuffer {
+  const binary = atob(base64);
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return bytes.buffer;
+}
+
 export class WanSignalingClient {
   private ws: WebSocket | null = null;
   private hostPc: RTCPeerConnection | null = null;
+  private hostPendingCandidates: RTCIceCandidateInit[] = [];
   private localBridgeWs: WebSocket | null = null;
+  private relayBridgeWs: WebSocket | null = null;
+  private relayPendingFromRemote: (string | ArrayBuffer)[] = [];
   private deviceInfo: DeviceInfo;
   private pingTimer: number | null = null;
   private reconnectTimer: number | null = null;
@@ -260,8 +282,24 @@ export class WanSignalingClient {
         onIncomingRequest(msg.fromId, msg.fromName, accept, reject);
       } else if (msg.type === 'signal' && msg.payload?.sdp?.type === 'offer') {
         await this.handleHostOffer(msg.fromId, msg.payload.sdp);
-      } else if (msg.type === 'signal' && msg.payload?.candidate && this.hostPc) {
-        await this.hostPc.addIceCandidate(msg.payload.candidate).catch(() => {});
+      } else if (msg.type === 'signal' && msg.payload?.candidate) {
+        if (this.hostPc && this.hostPc.remoteDescription) {
+          await this.hostPc.addIceCandidate(msg.payload.candidate).catch(() => {});
+        } else {
+          this.hostPendingCandidates.push(msg.payload.candidate);
+        }
+      } else if (msg.type === 'relay-open' && msg.fromId) {
+        this.handleHostRelayOpen(msg.fromId as string);
+      } else if (msg.type === 'relay-data') {
+        const data = msg.isBinary ? base64ToBuf(msg.data) : msg.data;
+        if (this.relayBridgeWs?.readyState === WebSocket.OPEN) {
+          this.relayBridgeWs.send(data);
+        } else if (this.relayBridgeWs?.readyState === WebSocket.CONNECTING) {
+          this.relayPendingFromRemote.push(data);
+        }
+      } else if (msg.type === 'relay-close') {
+        this.relayBridgeWs?.close();
+        this.relayBridgeWs = null;
       } else if (msg.type === 'wol-relay' && msg.macAddress) {
         await invoke('send_wol', { macAddress: msg.macAddress }).catch(() => {});
       } else if (msg.type === 'status-list' && msg.statuses && onStatusList) {
@@ -284,9 +322,52 @@ export class WanSignalingClient {
     };
   }
 
+  private handleHostRelayOpen(remoteId: string) {
+    this.relayBridgeWs?.close();
+    this.relayPendingFromRemote = [];
+    const bridge = new WebSocket(`ws://127.0.0.1:${this.deviceInfo.hostPort}`);
+    bridge.binaryType = 'arraybuffer';
+    this.relayBridgeWs = bridge;
+
+    bridge.onopen = () => {
+      while (this.relayPendingFromRemote.length > 0) {
+        const item = this.relayPendingFromRemote.shift();
+        if (item !== undefined) bridge.send(item);
+      }
+    };
+
+    bridge.onmessage = (bEv) => {
+      if (this.ws?.readyState !== WebSocket.OPEN) return;
+      const isBinary = bEv.data instanceof ArrayBuffer;
+      const data = isBinary ? bufToBase64(bEv.data) : String(bEv.data);
+      this.ws.send(
+        JSON.stringify({
+          type: 'relay-data',
+          targetId: remoteId,
+          fromId: this.deviceInfo.deviceId,
+          isBinary,
+          data,
+        }),
+      );
+    };
+
+    bridge.onclose = () => {
+      if (this.ws?.readyState === WebSocket.OPEN) {
+        this.ws.send(
+          JSON.stringify({
+            type: 'relay-close',
+            targetId: remoteId,
+            fromId: this.deviceInfo.deviceId,
+          }),
+        );
+      }
+    };
+  }
+
   private async handleHostOffer(remoteId: string, offer: RTCSessionDescriptionInit) {
     this.hostPc?.close();
     this.localBridgeWs?.close();
+    this.hostPendingCandidates = [];
 
     const pc = new RTCPeerConnection({ iceServers: DEFAULT_ICE_SERVERS });
     this.hostPc = pc;
@@ -339,6 +420,10 @@ export class WanSignalingClient {
     };
 
     await pc.setRemoteDescription(offer);
+    for (const c of this.hostPendingCandidates) {
+      await pc.addIceCandidate(c).catch(() => {});
+    }
+    this.hostPendingCandidates = [];
     const answer = await pc.createAnswer();
     await pc.setLocalDescription(answer);
 
@@ -368,12 +453,101 @@ export class WanSignalingClient {
       const dc = pc.createDataChannel('remote', { ordered: true });
       dc.binaryType = 'arraybuffer';
       let settled = false;
+      let usingRelay = false;
+      let p2pTimeout: number | null = null;
+      const pendingCandidates: RTCIceCandidateInit[] = [];
+
+      const switchToRelay = () => {
+        if (settled || usingRelay) return;
+        usingRelay = true;
+        if (p2pTimeout !== null) {
+          window.clearTimeout(p2pTimeout);
+          p2pTimeout = null;
+        }
+        dc.close();
+        pc.close();
+        callbacks.onStatus('P2P 차단 환경 감지 — 릴레이 서버 경유 연결 중...');
+        ws.send(
+          JSON.stringify({
+            type: 'relay-open',
+            targetId,
+            fromId: this.deviceInfo.deviceId,
+          }),
+        );
+        ws.send(
+          JSON.stringify({
+            type: 'relay-data',
+            targetId,
+            fromId: this.deviceInfo.deviceId,
+            isBinary: false,
+            data: JSON.stringify({
+              type: 'auth',
+              pin: options.pin ?? '',
+              clientName: this.deviceInfo.deviceName,
+              clientDeviceId: this.deviceInfo.deviceId,
+              trustToken: options.trustToken,
+              rememberDevice: options.rememberDevice ?? true,
+              isLocalBridge: false,
+            }),
+          }),
+        );
+      };
 
       const onSignalMessage = async (ev: MessageEvent) => {
         const msg = JSON.parse(ev.data);
         if (msg.type === 'error' && msg.targetId === targetId) {
           cleanup();
           reject(new Error(msg.message));
+          return;
+        }
+        if (msg.type === 'relay-data' && msg.fromId === targetId && usingRelay) {
+          const payload = msg.isBinary ? base64ToBuf(msg.data) : msg.data;
+          handleIncomingPayload(payload, callbacks, (meta) => {
+            if (!settled) {
+              settled = true;
+              resolve({
+                mode: 'wan',
+                remoteDeviceId: meta.deviceId,
+                remoteName: meta.deviceName,
+                remoteOs: meta.os,
+                width: meta.width,
+                height: meta.height,
+                monitors: meta.monitors,
+                macAddress: meta.macAddress,
+                issuedTrustToken: meta.issuedTrustToken,
+                sendControl: (ctrl) => {
+                  if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(
+                      JSON.stringify({
+                        type: 'relay-data',
+                        targetId,
+                        fromId: this.deviceInfo.deviceId,
+                        isBinary: false,
+                        data: JSON.stringify(ctrl),
+                      }),
+                    );
+                  }
+                },
+                close: () => {
+                  cleanup();
+                  if (ws.readyState === WebSocket.OPEN) {
+                    ws.send(
+                      JSON.stringify({
+                        type: 'relay-close',
+                        targetId,
+                        fromId: this.deviceInfo.deviceId,
+                      }),
+                    );
+                  }
+                },
+              });
+            }
+          });
+          return;
+        }
+        if (msg.type === 'relay-close' && msg.fromId === targetId && usingRelay) {
+          cleanup();
+          if (settled) callbacks.onDisconnected();
           return;
         }
         if (msg.type !== 'signal' || msg.fromId !== targetId) return;
@@ -383,6 +557,9 @@ export class WanSignalingClient {
           reject(new Error('상대방이 연결을 거절했습니다.'));
         } else if (msg.payload?.kind === 'accepted') {
           callbacks.onStatus('WebRTC P2P 협상 중...');
+          if (p2pTimeout === null) {
+            p2pTimeout = window.setTimeout(() => switchToRelay(), 8000);
+          }
           const offer = await pc.createOffer();
           await pc.setLocalDescription(offer);
           ws.send(
@@ -395,16 +572,34 @@ export class WanSignalingClient {
           );
         } else if (msg.payload?.sdp?.type === 'answer') {
           await pc.setRemoteDescription(msg.payload.sdp);
+          for (const c of pendingCandidates) {
+            await pc.addIceCandidate(c).catch(() => {});
+          }
+          pendingCandidates.length = 0;
         } else if (msg.payload?.candidate) {
-          await pc.addIceCandidate(msg.payload.candidate).catch(() => {});
+          if (pc.remoteDescription) {
+            await pc.addIceCandidate(msg.payload.candidate).catch(() => {});
+          } else {
+            pendingCandidates.push(msg.payload.candidate);
+          }
         }
       };
 
       const cleanup = () => {
+        if (p2pTimeout !== null) {
+          window.clearTimeout(p2pTimeout);
+          p2pTimeout = null;
+        }
         ws.removeEventListener('message', onSignalMessage);
       };
 
       ws.addEventListener('message', onSignalMessage);
+
+      pc.oniceconnectionstatechange = () => {
+        if (pc.iceConnectionState === 'failed') {
+          switchToRelay();
+        }
+      };
 
       pc.onicecandidate = (ev) => {
         if (ev.candidate && ws.readyState === WebSocket.OPEN) {
@@ -420,6 +615,10 @@ export class WanSignalingClient {
       };
 
       dc.onopen = () => {
+        if (p2pTimeout !== null) {
+          window.clearTimeout(p2pTimeout);
+          p2pTimeout = null;
+        }
         callbacks.onStatus('WAN 인증 중...');
         dc.send(
           JSON.stringify({
@@ -516,9 +715,11 @@ export class WanSignalingClient {
       this.reconnectTimer = null;
     }
     this.localBridgeWs?.close();
+    this.relayBridgeWs?.close();
     this.hostPc?.close();
     this.ws?.close();
     this.localBridgeWs = null;
+    this.relayBridgeWs = null;
     this.hostPc = null;
     this.ws = null;
   }

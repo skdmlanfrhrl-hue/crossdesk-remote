@@ -14,6 +14,9 @@ type SignalMessage =
   | { type: 'connect-request'; targetId: string; fromId: string; fromName: string; trustToken?: string }
   | { type: 'signal'; targetId: string; fromId: string; payload: unknown }
   | { type: 'wol-relay'; targetId: string; fromId: string; macAddress: string; trustToken?: string }
+  | { type: 'relay-open'; targetId: string; fromId: string }
+  | { type: 'relay-data'; targetId: string; fromId: string; isBinary: boolean; data: string }
+  | { type: 'relay-close'; targetId: string; fromId: string }
   | { type: 'ping' };
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -101,7 +104,13 @@ wss.on('connection', (ws) => {
       return;
     }
 
-    if (msg.type === 'connect-request' || msg.type === 'signal') {
+    if (
+      msg.type === 'connect-request' ||
+      msg.type === 'signal' ||
+      msg.type === 'relay-open' ||
+      msg.type === 'relay-data' ||
+      msg.type === 'relay-close'
+    ) {
       const target = devices.get(msg.targetId);
       if (!target) {
         sendJson(ws, {
