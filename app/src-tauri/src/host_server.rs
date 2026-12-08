@@ -1,5 +1,7 @@
+use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -222,25 +224,38 @@ async fn handle_client(
     let session_active = Arc::new(AtomicBool::new(true));
     let stream_max_width = Arc::new(AtomicU32::new(2240));
     let stream_quality = Arc::new(AtomicU8::new(85));
+    let stream_fps = Arc::new(AtomicU8::new(24));
     let last_clipboard = Arc::new(Mutex::new(get_clipboard_text().unwrap_or_default()));
     let mut pending_uploads: HashMap<String, (String, PathBuf, fs::File)> = HashMap::new();
 
-    // Screen capture loop (~24 FPS)
+    // Screen capture loop (skips identical frames to save bandwidth)
     let capture_active = Arc::clone(&session_active);
     let capture_host_running = Arc::clone(&host_running);
     let capture_max_w = Arc::clone(&stream_max_width);
     let capture_quality = Arc::clone(&stream_quality);
+    let capture_fps = Arc::clone(&stream_fps);
     let capture_monitor = Arc::clone(&selected_monitor);
     let frame_tx = out_tx.clone();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(Duration::from_millis(42));
+        let mut last_hash: u64 = 0;
+        let mut skipped_count: u8 = 0;
         while capture_active.load(Ordering::SeqCst) && capture_host_running.load(Ordering::SeqCst) {
-            interval.tick().await;
+            let fps = capture_fps.load(Ordering::Relaxed).clamp(4, 30) as u64;
+            tokio::time::sleep(Duration::from_millis(1000 / fps)).await;
             let mw = capture_max_w.load(Ordering::Relaxed);
             let q = capture_quality.load(Ordering::Relaxed);
             let mon = capture_monitor.load(Ordering::Relaxed);
             let res = tokio::task::spawn_blocking(move || capture_monitor_jpeg(mon, mw, q)).await;
             if let Ok(Ok((jpeg, _, _))) = res {
+                let mut hasher = DefaultHasher::new();
+                jpeg.hash(&mut hasher);
+                let h = hasher.finish();
+                if h == last_hash && skipped_count < 24 {
+                    skipped_count += 1;
+                    continue;
+                }
+                last_hash = h;
+                skipped_count = 0;
                 let _ = frame_tx.try_send(Message::Binary(jpeg.into()));
             }
         }
@@ -308,9 +323,16 @@ async fn handle_client(
                         let pong = serde_json::to_string(&HostMessage::Pong { ts }).unwrap_or_default();
                         let _ = out_tx.try_send(Message::Text(pong.into()));
                     }
-                    ClientMessage::SetQuality { max_width, quality } => {
+                    ClientMessage::SetQuality {
+                        max_width,
+                        quality,
+                        fps,
+                    } => {
                         stream_max_width.store(max_width.clamp(800, 3840), Ordering::Relaxed);
                         stream_quality.store(quality.clamp(40, 95), Ordering::Relaxed);
+                        if let Some(f) = fps {
+                            stream_fps.store(f.clamp(4, 30), Ordering::Relaxed);
+                        }
                     }
                     ClientMessage::SelectMonitor { index } => {
                         if let Ok((ox, oy, w, h)) = monitor_bounds(index) {

@@ -130,6 +130,8 @@ pub enum ClientMessage {
         #[serde(rename = "maxWidth")]
         max_width: u32,
         quality: u8,
+        #[serde(default)]
+        fps: Option<u8>,
     },
     SelectMonitor {
         index: usize,

@@ -455,6 +455,7 @@ export class WanSignalingClient {
       let settled = false;
       let usingRelay = false;
       let p2pTimeout: number | null = null;
+      let relayTimeout: number | null = null;
       const pendingCandidates: RTCIceCandidateInit[] = [];
 
       const switchToRelay = () => {
@@ -467,6 +468,17 @@ export class WanSignalingClient {
         dc.close();
         pc.close();
         callbacks.onStatus('P2P 차단 환경 감지 — 릴레이 서버 경유 연결 중...');
+        relayTimeout = window.setTimeout(() => {
+          if (!settled) {
+            settled = true;
+            cleanup();
+            reject(
+              new Error(
+                '릴레이 서버 응답 시간이 초과되었습니다. 양쪽 PC가 모두 최신 버전(v0.3.3+)인지 확인해 주세요.',
+              ),
+            );
+          }
+        }, 12000);
         ws.send(
           JSON.stringify({
             type: 'relay-open',
@@ -505,6 +517,25 @@ export class WanSignalingClient {
           handleIncomingPayload(payload, callbacks, (meta) => {
             if (!settled) {
               settled = true;
+              if (relayTimeout !== null) {
+                window.clearTimeout(relayTimeout);
+                relayTimeout = null;
+              }
+              const sendRelayControl = (ctrl: Record<string, unknown>) => {
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(
+                    JSON.stringify({
+                      type: 'relay-data',
+                      targetId,
+                      fromId: this.deviceInfo.deviceId,
+                      isBinary: false,
+                      data: JSON.stringify(ctrl),
+                    }),
+                  );
+                }
+              };
+              // Use lighter stream preset over relay to avoid saturating free server bandwidth
+              sendRelayControl({ type: 'set-quality', maxWidth: 1280, quality: 60, fps: 12 });
               resolve({
                 mode: 'wan',
                 remoteDeviceId: meta.deviceId,
@@ -515,19 +546,7 @@ export class WanSignalingClient {
                 monitors: meta.monitors,
                 macAddress: meta.macAddress,
                 issuedTrustToken: meta.issuedTrustToken,
-                sendControl: (ctrl) => {
-                  if (ws.readyState === WebSocket.OPEN) {
-                    ws.send(
-                      JSON.stringify({
-                        type: 'relay-data',
-                        targetId,
-                        fromId: this.deviceInfo.deviceId,
-                        isBinary: false,
-                        data: JSON.stringify(ctrl),
-                      }),
-                    );
-                  }
-                },
+                sendControl: sendRelayControl,
                 close: () => {
                   cleanup();
                   if (ws.readyState === WebSocket.OPEN) {
@@ -589,6 +608,10 @@ export class WanSignalingClient {
         if (p2pTimeout !== null) {
           window.clearTimeout(p2pTimeout);
           p2pTimeout = null;
+        }
+        if (relayTimeout !== null) {
+          window.clearTimeout(relayTimeout);
+          relayTimeout = null;
         }
         ws.removeEventListener('message', onSignalMessage);
       };
