@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { ActiveSession, DeviceInfo, MonitorInfo } from './types';
+import type { ActiveSession, DeviceInfo, MonitorInfo, RemoteFileEntry } from './types';
 
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -13,6 +13,11 @@ export interface ViewerCallbacks {
   onDisconnected: () => void;
   onClipboardSync?: (text: string) => void;
   onFileSaved?: (name: string, path: string) => void;
+  onDirList?: (path: string, parent: string | undefined, entries: RemoteFileEntry[]) => void;
+  onDownloadStart?: (transferId: string, name: string, totalSize: number) => void;
+  onDownloadData?: (transferId: string, dataBase64: string) => void;
+  onDownloadEnd?: (transferId: string) => void;
+  onDownloadErr?: (message: string) => void;
   onMonitorChanged?: (index: number, width: number, height: number) => void;
   onPong?: (ts?: number) => void;
 }
@@ -66,6 +71,16 @@ function handleIncomingPayload(
         callbacks.onClipboardSync?.(msg.text);
       } else if (msg.type === 'file-saved') {
         callbacks.onFileSaved?.(msg.name, msg.path);
+      } else if (msg.type === 'dir-list') {
+        callbacks.onDirList?.(msg.path, msg.parent, msg.entries ?? []);
+      } else if (msg.type === 'download-chunk-start') {
+        callbacks.onDownloadStart?.(msg.transferId, msg.name, msg.totalSize);
+      } else if (msg.type === 'download-chunk-data') {
+        callbacks.onDownloadData?.(msg.transferId, msg.dataBase64);
+      } else if (msg.type === 'download-chunk-end') {
+        callbacks.onDownloadEnd?.(msg.transferId);
+      } else if (msg.type === 'download-err') {
+        callbacks.onDownloadErr?.(msg.message);
       } else if (msg.type === 'monitor-changed') {
         callbacks.onMonitorChanged?.(msg.index, msg.width, msg.height);
       } else if (msg.type === 'pong') {

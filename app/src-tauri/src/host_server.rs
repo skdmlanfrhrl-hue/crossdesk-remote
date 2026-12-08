@@ -1,4 +1,6 @@
+use std::collections::HashMap;
 use std::fs;
+use std::io::{Read, Write};
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, AtomicUsize, Ordering};
@@ -14,7 +16,7 @@ use crate::os_bridge::{
     capture_monitor_jpeg, current_os_name, get_clipboard_text, list_monitors, monitor_bounds,
     InputInjector,
 };
-use crate::protocol::{decode_base64, ClientMessage, HostMessage};
+use crate::protocol::{decode_base64, encode_base64, ClientMessage, HostMessage, RemoteFileEntry};
 use crate::trusted_store::TrustedStore;
 use crate::wol::get_primary_mac_address;
 
@@ -216,11 +218,12 @@ async fn handle_client(
         }
     });
 
-    let (out_tx, mut out_rx) = mpsc::channel::<Message>(8);
+    let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
     let session_active = Arc::new(AtomicBool::new(true));
     let stream_max_width = Arc::new(AtomicU32::new(2240));
     let stream_quality = Arc::new(AtomicU8::new(85));
     let last_clipboard = Arc::new(Mutex::new(get_clipboard_text().unwrap_or_default()));
+    let mut pending_uploads: HashMap<String, (String, PathBuf, fs::File)> = HashMap::new();
 
     // Screen capture loop (~24 FPS)
     let capture_active = Arc::clone(&session_active);
@@ -340,9 +343,145 @@ async fn handle_client(
                                     path: dest.to_string_lossy().to_string(),
                                 })
                                 .unwrap_or_default();
-                                let _ = out_tx.try_send(Message::Text(saved.into()));
+                                let _ = out_tx.send(Message::Text(saved.into())).await;
                             }
                         }
+                    }
+                    ClientMessage::FileChunkStart {
+                        transfer_id,
+                        name,
+                        ..
+                    } => {
+                        let safe_name = Path::new(&name)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("crossdesk_file")
+                            .to_string();
+                        let _ = fs::create_dir_all(&download_dir);
+                        let dest = download_dir.join(&safe_name);
+                        if let Ok(file) = fs::File::create(&dest) {
+                            pending_uploads.insert(transfer_id, (safe_name, dest, file));
+                        }
+                    }
+                    ClientMessage::FileChunkData {
+                        transfer_id,
+                        data_base64,
+                    } => {
+                        if let Some((_, _, file)) = pending_uploads.get_mut(&transfer_id) {
+                            if let Ok(bytes) = decode_base64(&data_base64) {
+                                let _ = file.write_all(&bytes);
+                            }
+                        }
+                    }
+                    ClientMessage::FileChunkEnd { transfer_id } => {
+                        if let Some((safe_name, dest, mut file)) = pending_uploads.remove(&transfer_id) {
+                            let _ = file.flush();
+                            let saved = serde_json::to_string(&HostMessage::FileSaved {
+                                name: safe_name,
+                                path: dest.to_string_lossy().to_string(),
+                            })
+                            .unwrap_or_default();
+                            let _ = out_tx.send(Message::Text(saved.into())).await;
+                        }
+                    }
+                    ClientMessage::ListDir { path } => {
+                        let target_path = path
+                            .map(PathBuf::from)
+                            .filter(|p| p.exists())
+                            .unwrap_or_else(|| {
+                                download_dir
+                                    .parent()
+                                    .map(|p| p.to_path_buf())
+                                    .unwrap_or_else(|| download_dir.clone())
+                            });
+                        let parent = target_path.parent().map(|p| p.to_string_lossy().to_string());
+                        let mut entries = Vec::new();
+                        if let Ok(read_dir) = fs::read_dir(&target_path) {
+                            for entry in read_dir.flatten() {
+                                let name = entry.file_name().to_string_lossy().to_string();
+                                if name.starts_with('.') {
+                                    continue;
+                                }
+                                let meta = entry.metadata().ok();
+                                let is_dir = meta.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+                                let size = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+                                entries.push(RemoteFileEntry { name, is_dir, size });
+                            }
+                        }
+                        entries.sort_by(|a, b| {
+                            b.is_dir
+                                .cmp(&a.is_dir)
+                                .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+                        });
+                        let reply = serde_json::to_string(&HostMessage::DirList {
+                            path: target_path.to_string_lossy().to_string(),
+                            parent,
+                            entries,
+                        })
+                        .unwrap_or_default();
+                        let _ = out_tx.send(Message::Text(reply.into())).await;
+                    }
+                    ClientMessage::DownloadFile { path } => {
+                        let file_path = PathBuf::from(&path);
+                        let dl_tx = out_tx.clone();
+                        tokio::spawn(async move {
+                            let Ok(mut file) = fs::File::open(&file_path) else {
+                                let err = serde_json::to_string(&HostMessage::DownloadErr {
+                                    message: "파일을 열 수 없습니다.".to_string(),
+                                })
+                                .unwrap_or_default();
+                                let _ = dl_tx.send(Message::Text(err.into())).await;
+                                return;
+                            };
+                            let total_size = file.metadata().map(|m| m.len()).unwrap_or(0);
+                            let name = file_path
+                                .file_name()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("download")
+                                .to_string();
+                            let transfer_id = format!(
+                                "dl-{}",
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|d| d.as_millis())
+                                    .unwrap_or(0)
+                            );
+                            let start_msg = serde_json::to_string(&HostMessage::DownloadChunkStart {
+                                transfer_id: transfer_id.clone(),
+                                name,
+                                total_size,
+                            })
+                            .unwrap_or_default();
+                            if dl_tx.send(Message::Text(start_msg.into())).await.is_err() {
+                                return;
+                            }
+
+                            let mut buf = vec![0u8; 64 * 1024];
+                            loop {
+                                match file.read(&mut buf) {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        let chunk_msg =
+                                            serde_json::to_string(&HostMessage::DownloadChunkData {
+                                                transfer_id: transfer_id.clone(),
+                                                data_base64: encode_base64(&buf[..n]),
+                                            })
+                                            .unwrap_or_default();
+                                        if dl_tx.send(Message::Text(chunk_msg.into())).await.is_err()
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+
+                            let end_msg = serde_json::to_string(&HostMessage::DownloadChunkEnd {
+                                transfer_id,
+                            })
+                            .unwrap_or_default();
+                            let _ = dl_tx.send(Message::Text(end_msg.into())).await;
+                        });
                     }
                     ClientMessage::ClipboardSet { ref text } => {
                         if let Ok(mut guard) = last_clipboard.lock() {

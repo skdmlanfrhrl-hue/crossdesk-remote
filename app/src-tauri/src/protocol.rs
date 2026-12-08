@@ -35,6 +35,14 @@ pub struct MonitorInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct RemoteFileEntry {
+    pub name: String,
+    pub is_dir: bool,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SavedPcRecord {
     pub device_id: String,
     pub device_name: String,
@@ -101,12 +109,16 @@ pub enum ClientMessage {
         key: String,
         #[serde(default, rename = "mapCmdToCtrl")]
         map_cmd_to_ctrl: bool,
+        #[serde(default, rename = "mapCapsToHangul")]
+        map_caps_to_hangul: bool,
     },
     KeyUp {
         code: String,
         key: String,
         #[serde(default, rename = "mapCmdToCtrl")]
         map_cmd_to_ctrl: bool,
+        #[serde(default, rename = "mapCapsToHangul")]
+        map_caps_to_hangul: bool,
     },
     SendCombo {
         keys: Vec<String>,
@@ -126,6 +138,30 @@ pub enum ClientMessage {
         name: String,
         #[serde(rename = "dataBase64")]
         data_base64: String,
+    },
+    FileChunkStart {
+        #[serde(rename = "transferId")]
+        transfer_id: String,
+        name: String,
+        #[serde(rename = "totalSize")]
+        total_size: u64,
+    },
+    FileChunkData {
+        #[serde(rename = "transferId")]
+        transfer_id: String,
+        #[serde(rename = "dataBase64")]
+        data_base64: String,
+    },
+    FileChunkEnd {
+        #[serde(rename = "transferId")]
+        transfer_id: String,
+    },
+    ListDir {
+        #[serde(default)]
+        path: Option<String>,
+    },
+    DownloadFile {
+        path: String,
     },
     Ping {
         #[serde(default)]
@@ -162,6 +198,31 @@ pub enum HostMessage {
     FileSaved {
         name: String,
         path: String,
+    },
+    DirList {
+        path: String,
+        parent: Option<String>,
+        entries: Vec<RemoteFileEntry>,
+    },
+    DownloadChunkStart {
+        #[serde(rename = "transferId")]
+        transfer_id: String,
+        name: String,
+        #[serde(rename = "totalSize")]
+        total_size: u64,
+    },
+    DownloadChunkData {
+        #[serde(rename = "transferId")]
+        transfer_id: String,
+        #[serde(rename = "dataBase64")]
+        data_base64: String,
+    },
+    DownloadChunkEnd {
+        #[serde(rename = "transferId")]
+        transfer_id: String,
+    },
+    DownloadErr {
+        message: String,
     },
     ClipboardSync {
         text: String,
@@ -243,6 +304,30 @@ pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+/// Encodes bytes into a standard base64 string.
+pub fn encode_base64(input: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
+    for chunk in input.chunks(3) {
+        let b0 = chunk[0] as usize;
+        let b1 = if chunk.len() > 1 { chunk[1] as usize } else { 0 };
+        let b2 = if chunk.len() > 2 { chunk[2] as usize } else { 0 };
+        out.push(TABLE[(b0 >> 2) & 0x3F] as char);
+        out.push(TABLE[((b0 << 4) | (b1 >> 4)) & 0x3F] as char);
+        out.push(if chunk.len() > 1 {
+            TABLE[((b1 << 2) | (b2 >> 6)) & 0x3F] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            TABLE[b2 & 0x3F] as char
+        } else {
+            '='
+        });
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -275,6 +360,9 @@ mod tests {
     fn test_decode_base64() {
         assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
         assert_eq!(decode_base64("Q3Jvc3NEZXNr").unwrap(), b"CrossDesk");
+        assert_eq!(encode_base64(b"Hello"), "SGVsbG8=");
+        assert_eq!(encode_base64(b"CrossDesk"), "Q3Jvc3NEZXNr");
+        assert_eq!(decode_base64(&encode_base64(b"A")).unwrap(), b"A");
     }
 
     #[test]

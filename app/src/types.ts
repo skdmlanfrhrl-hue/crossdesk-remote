@@ -25,6 +25,12 @@ export interface MonitorInfo {
   isPrimary: boolean;
 }
 
+export interface RemoteFileEntry {
+  name: string;
+  isDir: boolean;
+  size: number;
+}
+
 export interface SavedPc {
   deviceId: string;
   deviceName: string;

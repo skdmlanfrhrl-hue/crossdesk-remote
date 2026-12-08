@@ -196,18 +196,40 @@ impl InputInjector {
                 code,
                 key,
                 map_cmd_to_ctrl,
+                map_caps_to_hangul,
             } => {
+                if code == "CapsLock" && *map_caps_to_hangul {
+                    #[cfg(target_os = "windows")]
+                    {
+                        let _ = self.enigo.key(Key::Hangul, Direction::Click);
+                    }
+                    #[cfg(not(target_os = "windows"))]
+                    {
+                        let _ = self.enigo.key(Key::CapsLock, Direction::Click);
+                    }
+                    return;
+                }
                 if let Some(k) = map_web_key(code, key, *map_cmd_to_ctrl) {
-                    let _ = self.enigo.key(k, Direction::Press);
+                    if matches!(k, Key::Unicode(_)) {
+                        let _ = self.enigo.key(k, Direction::Click);
+                    } else {
+                        let _ = self.enigo.key(k, Direction::Press);
+                    }
                 }
             }
             ClientMessage::KeyUp {
                 code,
                 key,
                 map_cmd_to_ctrl,
+                map_caps_to_hangul,
             } => {
+                if code == "CapsLock" && *map_caps_to_hangul {
+                    return;
+                }
                 if let Some(k) = map_web_key(code, key, *map_cmd_to_ctrl) {
-                    let _ = self.enigo.key(k, Direction::Release);
+                    if !matches!(k, Key::Unicode(_)) {
+                        let _ = self.enigo.key(k, Direction::Release);
+                    }
                 }
             }
             ClientMessage::SendCombo { keys } => {
@@ -229,7 +251,12 @@ impl InputInjector {
             | ClientMessage::Ping { .. }
             | ClientMessage::SetQuality { .. }
             | ClientMessage::SelectMonitor { .. }
-            | ClientMessage::FileUpload { .. } => {}
+            | ClientMessage::FileUpload { .. }
+            | ClientMessage::FileChunkStart { .. }
+            | ClientMessage::FileChunkData { .. }
+            | ClientMessage::FileChunkEnd { .. }
+            | ClientMessage::ListDir { .. }
+            | ClientMessage::DownloadFile { .. } => {}
         }
     }
 }
@@ -276,7 +303,104 @@ fn map_web_key(code: &str, key: &str, map_cmd_to_ctrl: bool) -> Option<Key> {
         "F10" => Some(Key::F10),
         "F11" => Some(Key::F11),
         "F12" => Some(Key::F12),
+        #[cfg(target_os = "windows")]
+        "KeyA" => Some(Key::A),
+        #[cfg(target_os = "windows")]
+        "KeyB" => Some(Key::B),
+        #[cfg(target_os = "windows")]
+        "KeyC" => Some(Key::C),
+        #[cfg(target_os = "windows")]
+        "KeyD" => Some(Key::D),
+        #[cfg(target_os = "windows")]
+        "KeyE" => Some(Key::E),
+        #[cfg(target_os = "windows")]
+        "KeyF" => Some(Key::F),
+        #[cfg(target_os = "windows")]
+        "KeyG" => Some(Key::G),
+        #[cfg(target_os = "windows")]
+        "KeyH" => Some(Key::H),
+        #[cfg(target_os = "windows")]
+        "KeyI" => Some(Key::I),
+        #[cfg(target_os = "windows")]
+        "KeyJ" => Some(Key::J),
+        #[cfg(target_os = "windows")]
+        "KeyK" => Some(Key::K),
+        #[cfg(target_os = "windows")]
+        "KeyL" => Some(Key::L),
+        #[cfg(target_os = "windows")]
+        "KeyM" => Some(Key::M),
+        #[cfg(target_os = "windows")]
+        "KeyN" => Some(Key::N),
+        #[cfg(target_os = "windows")]
+        "KeyO" => Some(Key::O),
+        #[cfg(target_os = "windows")]
+        "KeyP" => Some(Key::P),
+        #[cfg(target_os = "windows")]
+        "KeyQ" => Some(Key::Q),
+        #[cfg(target_os = "windows")]
+        "KeyR" => Some(Key::R),
+        #[cfg(target_os = "windows")]
+        "KeyS" => Some(Key::S),
+        #[cfg(target_os = "windows")]
+        "KeyT" => Some(Key::T),
+        #[cfg(target_os = "windows")]
+        "KeyU" => Some(Key::U),
+        #[cfg(target_os = "windows")]
+        "KeyV" => Some(Key::V),
+        #[cfg(target_os = "windows")]
+        "KeyW" => Some(Key::W),
+        #[cfg(target_os = "windows")]
+        "KeyX" => Some(Key::X),
+        #[cfg(target_os = "windows")]
+        "KeyY" => Some(Key::Y),
+        #[cfg(target_os = "windows")]
+        "KeyZ" => Some(Key::Z),
+        #[cfg(target_os = "windows")]
+        "Digit0" => Some(Key::Num0),
+        #[cfg(target_os = "windows")]
+        "Digit1" => Some(Key::Num1),
+        #[cfg(target_os = "windows")]
+        "Digit2" => Some(Key::Num2),
+        #[cfg(target_os = "windows")]
+        "Digit3" => Some(Key::Num3),
+        #[cfg(target_os = "windows")]
+        "Digit4" => Some(Key::Num4),
+        #[cfg(target_os = "windows")]
+        "Digit5" => Some(Key::Num5),
+        #[cfg(target_os = "windows")]
+        "Digit6" => Some(Key::Num6),
+        #[cfg(target_os = "windows")]
+        "Digit7" => Some(Key::Num7),
+        #[cfg(target_os = "windows")]
+        "Digit8" => Some(Key::Num8),
+        #[cfg(target_os = "windows")]
+        "Digit9" => Some(Key::Num9),
+        #[cfg(target_os = "windows")]
+        "Semicolon" => Some(Key::OEM1),
+        #[cfg(target_os = "windows")]
+        "Equal" => Some(Key::OEMPlus),
+        #[cfg(target_os = "windows")]
+        "Comma" => Some(Key::OEMComma),
+        #[cfg(target_os = "windows")]
+        "Minus" => Some(Key::OEMMinus),
+        #[cfg(target_os = "windows")]
+        "Period" => Some(Key::OEMPeriod),
+        #[cfg(target_os = "windows")]
+        "Slash" => Some(Key::OEM2),
+        #[cfg(target_os = "windows")]
+        "Backquote" => Some(Key::OEM3),
+        #[cfg(target_os = "windows")]
+        "BracketLeft" => Some(Key::OEM4),
+        #[cfg(target_os = "windows")]
+        "Backslash" => Some(Key::OEM5),
+        #[cfg(target_os = "windows")]
+        "BracketRight" => Some(Key::OEM6),
+        #[cfg(target_os = "windows")]
+        "Quote" => Some(Key::OEM7),
         _ => {
+            if let Some(ch) = physical_code_to_char(normalized) {
+                return Some(Key::Unicode(ch));
+            }
             let mut chars = key.chars();
             if let (Some(ch), None) = (chars.next(), chars.next()) {
                 Some(Key::Unicode(ch))
@@ -285,4 +409,18 @@ fn map_web_key(code: &str, key: &str, map_cmd_to_ctrl: bool) -> Option<Key> {
             }
         }
     }
+}
+
+fn physical_code_to_char(code: &str) -> Option<char> {
+    if let Some(rest) = code.strip_prefix("Key") {
+        if rest.len() == 1 {
+            return rest.chars().next().map(|c| c.to_ascii_lowercase());
+        }
+    }
+    if let Some(rest) = code.strip_prefix("Digit") {
+        if rest.len() == 1 {
+            return rest.chars().next();
+        }
+    }
+    None
 }

@@ -13,6 +13,7 @@ import type {
   DeviceInfo,
   PeerInfo,
   PermissionStatus,
+  RemoteFileEntry,
   SavedPc,
   TrustedClientView,
 } from './types';
@@ -74,8 +75,14 @@ export function App() {
   const [statusText, setStatusText] = useState('');
   const [errorText, setErrorText] = useState('');
   const [mapCmdToCtrl, setMapCmdToCtrl] = useState(true);
+  const [mapCapsToHangul, setMapCapsToHangul] = useState(true);
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [qualityPreset, setQualityPreset] = useState<'standard' | 'high' | 'ultra'>('high');
+
+  const [fileExplorerOpen, setFileExplorerOpen] = useState(false);
+  const [remotePath, setRemotePath] = useState('');
+  const [remoteParent, setRemoteParent] = useState<string | undefined>(undefined);
+  const [remoteEntries, setRemoteEntries] = useState<RemoteFileEntry[]>([]);
   const [incomingRequest, setIncomingRequest] = useState<{
     fromId: string;
     fromName: string;
@@ -90,6 +97,11 @@ export function App() {
   const manualCloseRef = useRef(false);
   const lastRemoteClipRef = useRef<string>('');
   const activeTargetPcRef = useRef<SavedPc | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const downloadQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const downloadsRef = useRef<
+    Record<string, { name: string; totalSize: number; receivedBytes: number; started: boolean }>
+  >({});
 
   useEffect(() => {
     savedPcsRef.current = savedPcs;
@@ -399,8 +411,41 @@ export function App() {
       }
     },
     onFileSaved: (name: string) => {
-      setViewerNotice(`파일 전송 완료: ${name} (상대방 다운로드 폴더)`);
+      setViewerNotice(`전송 완료: ${name} (상대방 다운로드 폴더)`);
       window.setTimeout(() => setViewerNotice(''), 3500);
+    },
+    onDirList: (path: string, parent: string | undefined, entries: RemoteFileEntry[]) => {
+      setRemotePath(path);
+      setRemoteParent(parent);
+      setRemoteEntries(entries);
+    },
+    onDownloadStart: (transferId: string, name: string, totalSize: number) => {
+      downloadsRef.current[transferId] = { name, totalSize, receivedBytes: 0, started: false };
+      setViewerNotice(`다운로드 시작: ${name}`);
+    },
+    onDownloadData: (transferId: string, dataBase64: string) => {
+      const meta = downloadsRef.current[transferId];
+      if (!meta) return;
+      const append = meta.started;
+      meta.started = true;
+      meta.receivedBytes += Math.floor((dataBase64.length * 3) / 4);
+      const pct = meta.totalSize > 0 ? Math.min(99, Math.round((meta.receivedBytes / meta.totalSize) * 100)) : 0;
+      setViewerNotice(`다운로드 중: ${meta.name} (${pct}%)`);
+      downloadQueueRef.current = downloadQueueRef.current.then(async () => {
+        await invoke('save_download_chunk', { name: meta.name, dataBase64, append });
+      });
+    },
+    onDownloadEnd: (transferId: string) => {
+      const meta = downloadsRef.current[transferId];
+      if (!meta) return;
+      downloadQueueRef.current = downloadQueueRef.current.then(() => {
+        setViewerNotice(`다운로드 완료: ${meta.name} (내 다운로드 폴더)`);
+        delete downloadsRef.current[transferId];
+        window.setTimeout(() => setViewerNotice(''), 3500);
+      });
+    },
+    onDownloadErr: (message: string) => {
+      setViewerNotice(`다운로드 오류: ${message}`);
     },
     onMonitorChanged: (index: number) => {
       setSelectedMonitor(index);
@@ -548,23 +593,42 @@ export function App() {
     }
   };
 
+  const sendFileInChunks = async (file: File) => {
+    if (!session) return;
+    const transferId = `up-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const chunkSize = 96 * 1024;
+    session.sendControl({
+      type: 'file-chunk-start',
+      transferId,
+      name: file.name,
+      totalSize: file.size,
+    });
+
+    let offset = 0;
+    while (offset < file.size) {
+      const slice = file.slice(offset, offset + chunkSize);
+      const buf = await slice.arrayBuffer();
+      session.sendControl({
+        type: 'file-chunk-data',
+        transferId,
+        dataBase64: arrayBufferToBase64(buf),
+      });
+      offset += buf.byteLength;
+      const pct = file.size > 0 ? Math.min(100, Math.round((offset / file.size) * 100)) : 100;
+      setViewerNotice(`업로드 중: ${file.name} (${pct}%)`);
+      await new Promise((r) => setTimeout(r, 4));
+    }
+
+    session.sendControl({ type: 'file-chunk-end', transferId });
+  };
+
   const handleDropFiles = async (e: React.DragEvent<HTMLDivElement>) => {
     e.preventDefault();
     setIsDragOver(false);
     if (!session) return;
     const files = Array.from(e.dataTransfer.files);
     for (const file of files) {
-      if (file.size > 15 * 1024 * 1024) {
-        setViewerNotice(`${file.name}: 15MB 이하 파일만 전송할 수 있습니다.`);
-        continue;
-      }
-      setViewerNotice(`파일 전송 중: ${file.name}...`);
-      const buf = await file.arrayBuffer();
-      session.sendControl({
-        type: 'file-upload',
-        name: file.name,
-        dataBase64: arrayBufferToBase64(buf),
-      });
+      await sendFileInChunks(file);
     }
   };
 
@@ -672,6 +736,27 @@ export function App() {
               />
               Cmd↔Ctrl
             </label>
+            <label className="toggle-label">
+              <input
+                type="checkbox"
+                checked={mapCapsToHangul}
+                onChange={(e) => setMapCapsToHangul(e.target.checked)}
+              />
+              CapsLock→한/영
+            </label>
+            <button
+              onClick={() => {
+                setFileExplorerOpen((prev) => {
+                  const next = !prev;
+                  if (next) {
+                    session.sendControl({ type: 'list-dir', path: remotePath || undefined });
+                  }
+                  return next;
+                });
+              }}
+            >
+              파일 주고받기
+            </button>
             <button onClick={() => void syncClipboardToRemote(false)}>클립보드</button>
             <button onClick={toggleFullscreen}>{isFullscreen ? '창 모드' : '전체 화면'}</button>
             <button
@@ -697,6 +782,78 @@ export function App() {
           onDrop={handleDropFiles}
         >
           {isDragOver && <div className="drop-overlay">여기에 놓으면 상대방 PC로 파일이 전송됩니다</div>}
+          {fileExplorerOpen && (
+            <div className="file-modal">
+              <div className="file-modal-header">
+                <strong>원격 파일 탐색기</strong>
+                <div className="row-gap">
+                  <input
+                    ref={fileInputRef}
+                    type="file"
+                    multiple
+                    style={{ display: 'none' }}
+                    onChange={async (e) => {
+                      const files = Array.from(e.target.files ?? []);
+                      for (const f of files) {
+                        await sendFileInChunks(f);
+                      }
+                      e.target.value = '';
+                    }}
+                  />
+                  <button className="btn-primary" onClick={() => fileInputRef.current?.click()}>
+                    파일 보내기
+                  </button>
+                  <button onClick={() => setFileExplorerOpen(false)}>닫기</button>
+                </div>
+              </div>
+              <div className="file-path-bar">
+                <span className="mono muted">{remotePath || '불러오는 중...'}</span>
+                {remoteParent && (
+                  <button
+                    onClick={() => session.sendControl({ type: 'list-dir', path: remoteParent })}
+                  >
+                    상위 폴더
+                  </button>
+                )}
+              </div>
+              <ul className="file-list">
+                {remoteEntries.map((entry) => {
+                  const sep = remotePath.includes('\\') ? '\\' : '/';
+                  const fullPath = `${remotePath.replace(/[\\/]+$/, '')}${sep}${entry.name}`;
+                  return (
+                    <li key={entry.name} className="file-row">
+                      <span className="mono">
+                        {entry.isDir ? '📁' : '📄'} {entry.name}
+                      </span>
+                      {entry.isDir ? (
+                        <button
+                          onClick={() => session.sendControl({ type: 'list-dir', path: fullPath })}
+                        >
+                          열기
+                        </button>
+                      ) : (
+                        <div className="row-gap">
+                          <span className="muted">
+                            {entry.size >= 1024 * 1024
+                              ? `${(entry.size / (1024 * 1024)).toFixed(1)} MB`
+                              : `${Math.max(1, Math.round(entry.size / 1024))} KB`}
+                          </span>
+                          <button
+                            className="btn-primary"
+                            onClick={() =>
+                              session.sendControl({ type: 'download-file', path: fullPath })
+                            }
+                          >
+                            내 PC로 받기
+                          </button>
+                        </div>
+                      )}
+                    </li>
+                  );
+                })}
+              </ul>
+            </div>
+          )}
           <canvas
             ref={canvasRef}
             tabIndex={0}
@@ -723,6 +880,7 @@ export function App() {
                 code: e.code,
                 key: e.key,
                 mapCmdToCtrl,
+                mapCapsToHangul,
               });
             }}
             onKeyUp={(e) => {
@@ -732,6 +890,7 @@ export function App() {
                 code: e.code,
                 key: e.key,
                 mapCmdToCtrl,
+                mapCapsToHangul,
               });
               if ((e.metaKey || e.ctrlKey) && (e.code === 'KeyC' || e.code === 'KeyX')) {
                 window.setTimeout(() => void syncClipboardToRemote(true), 120);

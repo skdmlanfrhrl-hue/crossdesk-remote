@@ -235,6 +235,36 @@ fn migrate_saved_pcs(state: State<'_, AppState>, items: Vec<SavedPcRecord>) -> V
     state.saved_pcs_store.merge_if_empty(items)
 }
 
+#[tauri::command]
+fn save_download_chunk(
+    state: State<'_, AppState>,
+    name: String,
+    data_base64: String,
+    append: bool,
+) -> Result<String, String> {
+    use std::io::Write;
+    let safe_name = std::path::Path::new(&name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("crossdesk_download")
+        .to_string();
+    let _ = fs::create_dir_all(&state.download_dir);
+    let dest = state.download_dir.join(&safe_name);
+    let bytes = crate::protocol::decode_base64(&data_base64)?;
+    let mut file = if append {
+        fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&dest)
+    } else {
+        fs::File::create(&dest)
+    }
+    .map_err(|e| format!("파일 쓰기 실패: {e}"))?;
+    file.write_all(&bytes)
+        .map_err(|e| format!("파일 저장 실패: {e}"))?;
+    Ok(dest.to_string_lossy().to_string())
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let show_main_window = |app: &tauri::AppHandle| {
@@ -367,6 +397,7 @@ pub fn run() {
             set_saved_pc_nickname,
             remove_saved_pc,
             migrate_saved_pcs,
+            save_download_chunk,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
