@@ -17,9 +17,18 @@ export interface PeerInfo {
   port: number;
 }
 
+export interface MonitorInfo {
+  index: number;
+  name: string;
+  width: number;
+  height: number;
+  isPrimary: boolean;
+}
+
 export interface SavedPc {
   deviceId: string;
   deviceName: string;
+  nickname?: string;
   os: string;
   lastIp?: string;
   lastPort?: number;
@@ -48,6 +57,7 @@ export interface ActiveSession {
   remoteOs: string;
   width: number;
   height: number;
+  monitors: MonitorInfo[];
   macAddress?: string;
   issuedTrustToken?: string;
   sendControl: (payload: Record<string, unknown>) => void;

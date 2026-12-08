@@ -1,5 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
-import type { ActiveSession, DeviceInfo } from './types';
+import type { ActiveSession, DeviceInfo, MonitorInfo } from './types';
 
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
   { urls: 'stun:stun.l.google.com:19302' },
@@ -11,6 +11,10 @@ export interface ViewerCallbacks {
   onStatus: (status: string) => void;
   onError: (err: string) => void;
   onDisconnected: () => void;
+  onClipboardSync?: (text: string) => void;
+  onFileSaved?: (name: string, path: string) => void;
+  onMonitorChanged?: (index: number, width: number, height: number) => void;
+  onPong?: (ts?: number) => void;
 }
 
 interface AuthMeta {
@@ -19,6 +23,7 @@ interface AuthMeta {
   os: string;
   width: number;
   height: number;
+  monitors: MonitorInfo[];
   macAddress?: string;
   issuedTrustToken?: string;
 }
@@ -51,11 +56,20 @@ function handleIncomingPayload(
           os: msg.os,
           width: msg.width,
           height: msg.height,
+          monitors: msg.monitors ?? [],
           macAddress: msg.macAddress,
           issuedTrustToken: msg.issuedTrustToken,
         });
       } else if (msg.type === 'auth-err') {
         callbacks.onError(msg.reason || 'Authentication failed');
+      } else if (msg.type === 'clipboard-sync' && typeof msg.text === 'string') {
+        callbacks.onClipboardSync?.(msg.text);
+      } else if (msg.type === 'file-saved') {
+        callbacks.onFileSaved?.(msg.name, msg.path);
+      } else if (msg.type === 'monitor-changed') {
+        callbacks.onMonitorChanged?.(msg.index, msg.width, msg.height);
+      } else if (msg.type === 'pong') {
+        callbacks.onPong?.(msg.ts);
       }
     } catch {
       // Ignore malformed control message
@@ -107,6 +121,7 @@ export function connectLanDirect(
             remoteOs: meta.os,
             width: meta.width,
             height: meta.height,
+            monitors: meta.monitors,
             macAddress: meta.macAddress,
             issuedTrustToken: meta.issuedTrustToken,
             sendControl: (payload) => {
@@ -156,6 +171,7 @@ export class WanSignalingClient {
     onStateChange: (connected: boolean) => void,
     onIncomingRequest: (fromId: string, fromName: string, accept: () => void, reject: () => void) => void,
     onStatusList?: (statuses: Record<string, boolean>) => void,
+    onPresence?: (deviceId: string, online: boolean) => void,
   ) {
     this.disconnect();
     this.manualDisconnect = false;
@@ -167,7 +183,7 @@ export class WanSignalingClient {
       this.reconnectTimer = window.setTimeout(() => {
         this.reconnectTimer = null;
         if (!this.manualDisconnect) {
-          this.connect(signalingUrl, onStateChange, onIncomingRequest, onStatusList);
+          this.connect(signalingUrl, onStateChange, onIncomingRequest, onStatusList, onPresence);
         }
       }, 5000);
     };
@@ -235,6 +251,8 @@ export class WanSignalingClient {
         await invoke('send_wol', { macAddress: msg.macAddress }).catch(() => {});
       } else if (msg.type === 'status-list' && msg.statuses && onStatusList) {
         onStatusList(msg.statuses as Record<string, boolean>);
+      } else if (msg.type === 'presence' && msg.deviceId && onPresence) {
+        onPresence(msg.deviceId as string, Boolean(msg.online));
       }
     };
 
@@ -412,6 +430,7 @@ export class WanSignalingClient {
               remoteOs: meta.os,
               width: meta.width,
               height: meta.height,
+              monitors: meta.monitors,
               macAddress: meta.macAddress,
               issuedTrustToken: meta.issuedTrustToken,
               sendControl: (payload) => {

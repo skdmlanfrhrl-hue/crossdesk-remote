@@ -1,9 +1,12 @@
 use arboard::Clipboard;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
-use image::{codecs::jpeg::JpegEncoder, DynamicImage, imageops::FilterType};
+use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage};
 use xcap::Monitor;
 
-use crate::protocol::{normalize_key_code, normalized_to_pixel, ClientMessage, PermissionStatus};
+use crate::protocol::{
+    normalize_key_code, normalized_to_pixel_with_origin, ClientMessage, MonitorInfo,
+    PermissionStatus,
+};
 
 #[cfg(target_os = "macos")]
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -50,29 +53,54 @@ pub fn check_permissions() -> PermissionStatus {
     }
 }
 
-pub fn primary_screen_size() -> Result<(u32, u32), String> {
+pub fn list_monitors() -> Vec<MonitorInfo> {
+    let Ok(monitors) = Monitor::all() else {
+        return Vec::new();
+    };
+    monitors
+        .into_iter()
+        .enumerate()
+        .map(|(index, m)| MonitorInfo {
+            index,
+            name: m
+                .name()
+                .unwrap_or_else(|_| format!("모니터 {}", index + 1)),
+            width: m.width().unwrap_or(1920),
+            height: m.height().unwrap_or(1080),
+            is_primary: m.is_primary().unwrap_or(index == 0),
+        })
+        .collect()
+}
+
+pub fn monitor_bounds(monitor_index: usize) -> Result<(i32, i32, u32, u32), String> {
     let monitors = Monitor::all().map_err(|e| format!("Failed to list monitors: {e}"))?;
-    let primary = monitors
-        .iter()
-        .find(|m| m.is_primary().unwrap_or(false))
+    let target = monitors
+        .get(monitor_index)
+        .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
         .or_else(|| monitors.first())
         .ok_or_else(|| "No monitors found".to_string())?;
 
-    let w = primary.width().map_err(|e| format!("Monitor width error: {e}"))?;
-    let h = primary.height().map_err(|e| format!("Monitor height error: {e}"))?;
-    Ok((w, h))
+    let x = target.x().unwrap_or(0);
+    let y = target.y().unwrap_or(0);
+    let w = target.width().map_err(|e| format!("Monitor width error: {e}"))?;
+    let h = target.height().map_err(|e| format!("Monitor height error: {e}"))?;
+    Ok((x, y, w, h))
 }
 
-/// Captures the primary display, downscales if wider than `max_width`, and encodes as JPEG.
-pub fn capture_primary_screen_jpeg(max_width: u32, quality: u8) -> Result<(Vec<u8>, u32, u32), String> {
+/// Captures the selected display, downscales if wider than `max_width`, and encodes as JPEG.
+pub fn capture_monitor_jpeg(
+    monitor_index: usize,
+    max_width: u32,
+    quality: u8,
+) -> Result<(Vec<u8>, u32, u32), String> {
     let monitors = Monitor::all().map_err(|e| format!("Monitor::all failed: {e}"))?;
-    let primary = monitors
-        .into_iter()
-        .find(|m| m.is_primary().unwrap_or(false))
-        .or_else(|| Monitor::all().ok().and_then(|mut v| v.drain(..).next()))
+    let target = monitors
+        .get(monitor_index)
+        .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
+        .or_else(|| monitors.first())
         .ok_or_else(|| "No monitors available".to_string())?;
 
-    let rgba = primary
+    let rgba = target
         .capture_image()
         .map_err(|e| format!("Screen capture failed: {e}"))?;
 
@@ -87,7 +115,7 @@ pub fn capture_primary_screen_jpeg(max_width: u32, quality: u8) -> Result<(Vec<u
         rgb_img
     };
 
-    let mut buf = Vec::with_capacity(64 * 1024);
+    let mut buf = Vec::with_capacity(96 * 1024);
     let mut encoder = JpegEncoder::new_with_quality(&mut buf, quality);
     encoder
         .encode(
@@ -124,19 +152,29 @@ impl InputInjector {
         Ok(Self { enigo })
     }
 
-    pub fn handle_message(&mut self, msg: &ClientMessage, screen_w: i32, screen_h: i32) {
+    pub fn handle_message(
+        &mut self,
+        msg: &ClientMessage,
+        origin_x: i32,
+        origin_y: i32,
+        screen_w: i32,
+        screen_h: i32,
+    ) {
         match msg {
             ClientMessage::MouseMove { x, y } => {
-                let (px, py) = normalized_to_pixel(*x, *y, screen_w, screen_h);
+                let (px, py) =
+                    normalized_to_pixel_with_origin(*x, *y, origin_x, origin_y, screen_w, screen_h);
                 let _ = self.enigo.move_mouse(px, py, Coordinate::Abs);
             }
             ClientMessage::MouseDown { x, y, button } => {
-                let (px, py) = normalized_to_pixel(*x, *y, screen_w, screen_h);
+                let (px, py) =
+                    normalized_to_pixel_with_origin(*x, *y, origin_x, origin_y, screen_w, screen_h);
                 let _ = self.enigo.move_mouse(px, py, Coordinate::Abs);
                 let _ = self.enigo.button(parse_mouse_button(button), Direction::Press);
             }
             ClientMessage::MouseUp { x, y, button } => {
-                let (px, py) = normalized_to_pixel(*x, *y, screen_w, screen_h);
+                let (px, py) =
+                    normalized_to_pixel_with_origin(*x, *y, origin_x, origin_y, screen_w, screen_h);
                 let _ = self.enigo.move_mouse(px, py, Coordinate::Abs);
                 let _ = self.enigo.button(parse_mouse_button(button), Direction::Release);
             }
@@ -172,12 +210,26 @@ impl InputInjector {
                     let _ = self.enigo.key(k, Direction::Release);
                 }
             }
+            ClientMessage::SendCombo { keys } => {
+                let mapped: Vec<Key> = keys
+                    .iter()
+                    .filter_map(|k| map_web_key(k, k, false))
+                    .collect();
+                for k in &mapped {
+                    let _ = self.enigo.key(*k, Direction::Press);
+                }
+                for k in mapped.iter().rev() {
+                    let _ = self.enigo.key(*k, Direction::Release);
+                }
+            }
             ClientMessage::ClipboardSet { text } => {
                 let _ = set_clipboard_text(text);
             }
             ClientMessage::Auth { .. }
-            | ClientMessage::Ping
-            | ClientMessage::SetQuality { .. } => {}
+            | ClientMessage::Ping { .. }
+            | ClientMessage::SetQuality { .. }
+            | ClientMessage::SelectMonitor { .. }
+            | ClientMessage::FileUpload { .. } => {}
         }
     }
 }

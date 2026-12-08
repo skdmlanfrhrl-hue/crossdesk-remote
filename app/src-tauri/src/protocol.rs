@@ -25,6 +25,33 @@ pub struct PeerInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct MonitorInfo {
+    pub index: usize,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SavedPcRecord {
+    pub device_id: String,
+    pub device_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub nickname: Option<String>,
+    pub os: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_ip: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mac_address: Option<String>,
+    pub trust_token: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PermissionStatus {
     pub os: String,
     pub screen_recording: bool,
@@ -81,6 +108,9 @@ pub enum ClientMessage {
         #[serde(default, rename = "mapCmdToCtrl")]
         map_cmd_to_ctrl: bool,
     },
+    SendCombo {
+        keys: Vec<String>,
+    },
     ClipboardSet {
         text: String,
     },
@@ -89,7 +119,18 @@ pub enum ClientMessage {
         max_width: u32,
         quality: u8,
     },
-    Ping,
+    SelectMonitor {
+        index: usize,
+    },
+    FileUpload {
+        name: String,
+        #[serde(rename = "dataBase64")]
+        data_base64: String,
+    },
+    Ping {
+        #[serde(default)]
+        ts: Option<u64>,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,6 +144,8 @@ pub enum HostMessage {
         os: String,
         width: u32,
         height: u32,
+        #[serde(default)]
+        monitors: Vec<MonitorInfo>,
         #[serde(skip_serializing_if = "Option::is_none", rename = "macAddress")]
         mac_address: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none", rename = "issuedTrustToken")]
@@ -111,19 +154,42 @@ pub enum HostMessage {
     AuthErr {
         reason: String,
     },
+    MonitorChanged {
+        index: usize,
+        width: u32,
+        height: u32,
+    },
+    FileSaved {
+        name: String,
+        path: String,
+    },
     ClipboardSync {
         text: String,
     },
-    Pong,
+    Pong {
+        #[serde(default)]
+        ts: Option<u64>,
+    },
 }
 
-/// Converts normalized coordinates `[0.0, 1.0]` to clamped pixel coordinates on the target screen.
-pub fn normalized_to_pixel(nx: f64, ny: f64, width: i32, height: i32) -> (i32, i32) {
+/// Converts normalized coordinates `[0.0, 1.0]` to clamped pixel coordinates on the target monitor,
+/// accounting for multi-monitor virtual desktop offsets `(origin_x, origin_y)`.
+pub fn normalized_to_pixel_with_origin(
+    nx: f64,
+    ny: f64,
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32) {
     let clamped_x = nx.clamp(0.0, 1.0);
     let clamped_y = ny.clamp(0.0, 1.0);
     let max_x = (width - 1).max(0) as f64;
     let max_y = (height - 1).max(0) as f64;
-    ((clamped_x * max_x).round() as i32, (clamped_y * max_y).round() as i32)
+    (
+        origin_x + (clamped_x * max_x).round() as i32,
+        origin_y + (clamped_y * max_y).round() as i32,
+    )
 }
 
 /// Maps a browser `KeyboardEvent.code` to a canonical key identifier,
@@ -139,16 +205,62 @@ pub fn normalize_key_code(code: &str, map_cmd_to_ctrl: bool) -> &str {
     code
 }
 
+/// Decodes a standard base64 string into bytes.
+pub fn decode_base64(input: &str) -> Result<Vec<u8>, String> {
+    fn val(b: u8) -> Result<u8, String> {
+        match b {
+            b'A'..=b'Z' => Ok(b - b'A'),
+            b'a'..=b'z' => Ok(b - b'a' + 26),
+            b'0'..=b'9' => Ok(b - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("Invalid base64 character".to_string()),
+        }
+    }
+
+    let bytes: Vec<u8> = input
+        .bytes()
+        .filter(|b| !b.is_ascii_whitespace())
+        .collect();
+    if bytes.len() % 4 != 0 {
+        return Err("Invalid base64 length".to_string());
+    }
+
+    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
+    for chunk in bytes.chunks_exact(4) {
+        let a = val(chunk[0])?;
+        let b = val(chunk[1])?;
+        out.push((a << 2) | (b >> 4));
+        if chunk[2] != b'=' {
+            let c = val(chunk[2])?;
+            out.push((b << 4) | (c >> 2));
+            if chunk[3] != b'=' {
+                let d = val(chunk[3])?;
+                out.push((c << 6) | d);
+            }
+        }
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn test_normalized_to_pixel_clamps_and_scales() {
-        assert_eq!(normalized_to_pixel(0.0, 0.0, 1920, 1080), (0, 0));
-        assert_eq!(normalized_to_pixel(1.0, 1.0, 1920, 1080), (1919, 1079));
-        assert_eq!(normalized_to_pixel(0.5, 0.5, 1920, 1080), (960, 540));
-        assert_eq!(normalized_to_pixel(-0.5, 1.5, 1920, 1080), (0, 1079));
+    fn test_normalized_to_pixel_with_origin() {
+        assert_eq!(
+            normalized_to_pixel_with_origin(0.0, 0.0, 1920, 0, 1920, 1080),
+            (1920, 0)
+        );
+        assert_eq!(
+            normalized_to_pixel_with_origin(1.0, 1.0, 0, 0, 1920, 1080),
+            (1919, 1079)
+        );
+        assert_eq!(
+            normalized_to_pixel_with_origin(0.5, 0.5, 0, 0, 1920, 1080),
+            (960, 540)
+        );
     }
 
     #[test]
@@ -157,6 +269,12 @@ mod tests {
         assert_eq!(normalize_key_code("MetaRight", true), "ControlRight");
         assert_eq!(normalize_key_code("MetaLeft", false), "MetaLeft");
         assert_eq!(normalize_key_code("KeyC", true), "KeyC");
+    }
+
+    #[test]
+    fn test_decode_base64() {
+        assert_eq!(decode_base64("SGVsbG8=").unwrap(), b"Hello");
+        assert_eq!(decode_base64("Q3Jvc3NEZXNr").unwrap(), b"CrossDesk");
     }
 
     #[test]

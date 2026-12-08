@@ -1,5 +1,7 @@
+use std::fs;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -9,9 +11,10 @@ use tokio::sync::{mpsc, Notify};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 use crate::os_bridge::{
-    capture_primary_screen_jpeg, current_os_name, primary_screen_size, InputInjector,
+    capture_monitor_jpeg, current_os_name, get_clipboard_text, list_monitors, monitor_bounds,
+    InputInjector,
 };
-use crate::protocol::{ClientMessage, HostMessage};
+use crate::protocol::{decode_base64, ClientMessage, HostMessage};
 use crate::trusted_store::TrustedStore;
 use crate::wol::get_primary_mac_address;
 
@@ -37,6 +40,7 @@ pub async fn start_host_server(
     device_name: String,
     pin_state: Arc<Mutex<String>>,
     trusted_store: Arc<TrustedStore>,
+    download_dir: PathBuf,
 ) -> Result<(u16, Arc<HostControl>), String> {
     let listener = match TcpListener::bind(("0.0.0.0", preferred_port)).await {
         Ok(l) => l,
@@ -72,8 +76,9 @@ pub async fn start_host_server(
                             let pin_ref = Arc::clone(&pin_state);
                             let trust_ref = Arc::clone(&trusted_store);
                             let run_ref = Arc::clone(&running);
+                            let dl_dir = download_dir.clone();
                             tokio::spawn(async move {
-                                let _ = handle_client(stream, addr, id, name, pin_ref, trust_ref, run_ref).await;
+                                let _ = handle_client(stream, addr, id, name, pin_ref, trust_ref, run_ref, dl_dir).await;
                             });
                         }
                         Err(_) => break,
@@ -94,6 +99,7 @@ async fn handle_client(
     pin_state: Arc<Mutex<String>>,
     trusted_store: Arc<TrustedStore>,
     host_running: Arc<AtomicBool>,
+    download_dir: PathBuf,
 ) -> Result<(), String> {
     let ws_stream = accept_async(stream)
         .await
@@ -101,7 +107,6 @@ async fn handle_client(
 
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
-    // Wait for Auth message
     let first_msg = ws_rx
         .next()
         .await
@@ -127,11 +132,12 @@ async fn handle_client(
                 let is_pin_ok = !current_pin.is_empty() && pin == current_pin;
 
                 if is_bridge_ok || is_token_ok || is_pin_ok {
-                    let issued = if (is_pin_ok || is_bridge_ok) && remember_device && !client_device_id.is_empty() {
-                        Some(trusted_store.issue_or_update(&client_device_id, &client_name))
-                    } else {
-                        None
-                    };
+                    let issued =
+                        if (is_pin_ok || is_bridge_ok) && remember_device && !client_device_id.is_empty() {
+                            Some(trusted_store.issue_or_update(&client_device_id, &client_name))
+                        } else {
+                            None
+                        };
                     (true, issued)
                 } else {
                     (false, None)
@@ -151,13 +157,30 @@ async fn handle_client(
         return Err("Authentication failed".to_string());
     }
 
-    let (screen_w, screen_h) = primary_screen_size().unwrap_or((1920, 1080));
+    // Prevent host PC from sleeping while remote session is active
+    let _awake_guard = keepawake::Builder::default()
+        .display(true)
+        .idle(true)
+        .reason("CrossDesk remote session active")
+        .create()
+        .ok();
+
+    let monitors = list_monitors();
+    let initial_idx = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .map(|m| m.index)
+        .unwrap_or(0);
+    let (init_ox, init_oy, screen_w, screen_h) =
+        monitor_bounds(initial_idx).unwrap_or((0, 0, 1920, 1080));
+
     let ok_payload = serde_json::to_string(&HostMessage::AuthOk {
         device_id: host_device_id,
         device_name,
         os: current_os_name().to_string(),
         width: screen_w,
         height: screen_h,
+        monitors,
         mac_address: get_primary_mac_address(),
         issued_trust_token,
     })
@@ -167,29 +190,44 @@ async fn handle_client(
         .await
         .map_err(|e| format!("Send AuthOk failed: {e}"))?;
 
-    // Dedicated thread for OS input injection (Enigo is not Send on all platforms)
+    let origin_x = Arc::new(AtomicI32::new(init_ox));
+    let origin_y = Arc::new(AtomicI32::new(init_oy));
+    let target_w = Arc::new(AtomicI32::new(screen_w as i32));
+    let target_h = Arc::new(AtomicI32::new(screen_h as i32));
+    let selected_monitor = Arc::new(AtomicUsize::new(initial_idx));
+
+    // Dedicated thread for OS input injection
     let (input_tx, input_rx) = std::sync::mpsc::channel::<ClientMessage>();
-    let sw = screen_w as i32;
-    let sh = screen_h as i32;
+    let in_ox = Arc::clone(&origin_x);
+    let in_oy = Arc::clone(&origin_y);
+    let in_w = Arc::clone(&target_w);
+    let in_h = Arc::clone(&target_h);
     std::thread::spawn(move || {
         if let Ok(mut injector) = InputInjector::new() {
             while let Ok(msg) = input_rx.recv() {
-                injector.handle_message(&msg, sw, sh);
+                injector.handle_message(
+                    &msg,
+                    in_ox.load(Ordering::Relaxed),
+                    in_oy.load(Ordering::Relaxed),
+                    in_w.load(Ordering::Relaxed),
+                    in_h.load(Ordering::Relaxed),
+                );
             }
         }
     });
 
-    // Outbound channel for frames & control messages
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(8);
     let session_active = Arc::new(AtomicBool::new(true));
     let stream_max_width = Arc::new(AtomicU32::new(2240));
     let stream_quality = Arc::new(AtomicU8::new(85));
+    let last_clipboard = Arc::new(Mutex::new(get_clipboard_text().unwrap_or_default()));
 
     // Screen capture loop (~24 FPS)
     let capture_active = Arc::clone(&session_active);
     let capture_host_running = Arc::clone(&host_running);
     let capture_max_w = Arc::clone(&stream_max_width);
     let capture_quality = Arc::clone(&stream_quality);
+    let capture_monitor = Arc::clone(&selected_monitor);
     let frame_tx = out_tx.clone();
     tokio::spawn(async move {
         let mut interval = tokio::time::interval(Duration::from_millis(42));
@@ -197,10 +235,44 @@ async fn handle_client(
             interval.tick().await;
             let mw = capture_max_w.load(Ordering::Relaxed);
             let q = capture_quality.load(Ordering::Relaxed);
-            let res = tokio::task::spawn_blocking(move || capture_primary_screen_jpeg(mw, q)).await;
+            let mon = capture_monitor.load(Ordering::Relaxed);
+            let res = tokio::task::spawn_blocking(move || capture_monitor_jpeg(mon, mw, q)).await;
             if let Ok(Ok((jpeg, _, _))) = res {
-                if frame_tx.try_send(Message::Binary(jpeg.into())).is_err() {
-                    // Drop frame if client is backpressured to keep latency low
+                let _ = frame_tx.try_send(Message::Binary(jpeg.into()));
+            }
+        }
+    });
+
+    // Auto clipboard sync (Host -> Client)
+    let clip_active = Arc::clone(&session_active);
+    let clip_host_running = Arc::clone(&host_running);
+    let clip_state = Arc::clone(&last_clipboard);
+    let clip_tx = out_tx.clone();
+    tokio::spawn(async move {
+        let mut interval = tokio::time::interval(Duration::from_millis(1200));
+        while clip_active.load(Ordering::SeqCst) && clip_host_running.load(Ordering::SeqCst) {
+            interval.tick().await;
+            if let Ok(Ok(current)) = tokio::task::spawn_blocking(get_clipboard_text).await {
+                if !current.is_empty() {
+                    let changed = {
+                        if let Ok(mut guard) = clip_state.lock() {
+                            if *guard != current {
+                                *guard = current.clone();
+                                true
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    };
+                    if changed {
+                        let msg = serde_json::to_string(&HostMessage::ClipboardSync {
+                            text: current,
+                        })
+                        .unwrap_or_default();
+                        let _ = clip_tx.try_send(Message::Text(msg.into()));
+                    }
                 }
             }
         }
@@ -226,26 +298,65 @@ async fn handle_client(
         if !host_running.load(Ordering::SeqCst) {
             break;
         }
-        match msg {
-            Message::Text(text) => {
-                if let Ok(client_msg) = serde_json::from_str::<ClientMessage>(&text) {
-                    match client_msg {
-                        ClientMessage::Ping => {
-                            let pong = serde_json::to_string(&HostMessage::Pong).unwrap_or_default();
-                            let _ = out_tx.try_send(Message::Text(pong.into()));
+        if let Message::Text(text) = msg {
+            if let Ok(client_msg) = serde_json::from_str::<ClientMessage>(&text) {
+                match client_msg {
+                    ClientMessage::Ping { ts } => {
+                        let pong = serde_json::to_string(&HostMessage::Pong { ts }).unwrap_or_default();
+                        let _ = out_tx.try_send(Message::Text(pong.into()));
+                    }
+                    ClientMessage::SetQuality { max_width, quality } => {
+                        stream_max_width.store(max_width.clamp(800, 3840), Ordering::Relaxed);
+                        stream_quality.store(quality.clamp(40, 95), Ordering::Relaxed);
+                    }
+                    ClientMessage::SelectMonitor { index } => {
+                        if let Ok((ox, oy, w, h)) = monitor_bounds(index) {
+                            selected_monitor.store(index, Ordering::Relaxed);
+                            origin_x.store(ox, Ordering::Relaxed);
+                            origin_y.store(oy, Ordering::Relaxed);
+                            target_w.store(w as i32, Ordering::Relaxed);
+                            target_h.store(h as i32, Ordering::Relaxed);
+                            let changed = serde_json::to_string(&HostMessage::MonitorChanged {
+                                index,
+                                width: w,
+                                height: h,
+                            })
+                            .unwrap_or_default();
+                            let _ = out_tx.try_send(Message::Text(changed.into()));
                         }
-                        ClientMessage::SetQuality { max_width, quality } => {
-                            stream_max_width.store(max_width.clamp(800, 3840), Ordering::Relaxed);
-                            stream_quality.store(quality.clamp(40, 95), Ordering::Relaxed);
+                    }
+                    ClientMessage::FileUpload { name, data_base64 } => {
+                        let safe_name = Path::new(&name)
+                            .file_name()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("crossdesk_file")
+                            .to_string();
+                        if let Ok(bytes) = decode_base64(&data_base64) {
+                            let _ = fs::create_dir_all(&download_dir);
+                            let dest = download_dir.join(&safe_name);
+                            if fs::write(&dest, bytes).is_ok() {
+                                let saved = serde_json::to_string(&HostMessage::FileSaved {
+                                    name: safe_name,
+                                    path: dest.to_string_lossy().to_string(),
+                                })
+                                .unwrap_or_default();
+                                let _ = out_tx.try_send(Message::Text(saved.into()));
+                            }
                         }
-                        other => {
-                            let _ = input_tx.send(other);
+                    }
+                    ClientMessage::ClipboardSet { ref text } => {
+                        if let Ok(mut guard) = last_clipboard.lock() {
+                            *guard = text.clone();
                         }
+                        let _ = input_tx.send(client_msg);
+                    }
+                    other => {
+                        let _ = input_tx.send(other);
                     }
                 }
             }
-            Message::Close(_) => break,
-            _ => {}
+        } else if matches!(msg, Message::Close(_)) {
+            break;
         }
     }
 

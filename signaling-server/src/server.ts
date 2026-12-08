@@ -37,6 +37,15 @@ function sendJson(ws: WebSocket, data: unknown) {
   }
 }
 
+function broadcastPresence(deviceId: string, online: boolean, excludeWs?: WebSocket) {
+  const payload = JSON.stringify({ type: 'presence', deviceId, online });
+  for (const peer of devices.values()) {
+    if (peer.ws !== excludeWs && peer.ws.readyState === WebSocket.OPEN) {
+      peer.ws.send(payload);
+    }
+  }
+}
+
 wss.on('connection', (ws) => {
   let currentDeviceId: string | null = null;
 
@@ -67,6 +76,7 @@ wss.on('connection', (ws) => {
         ws,
       });
       sendJson(ws, { type: 'registered', deviceId: msg.deviceId });
+      broadcastPresence(msg.deviceId, true, ws);
       return;
     }
 
@@ -110,6 +120,7 @@ wss.on('connection', (ws) => {
       const existing = devices.get(currentDeviceId);
       if (existing?.ws === ws) {
         devices.delete(currentDeviceId);
+        broadcastPresence(currentDeviceId, false, ws);
       }
     }
   });

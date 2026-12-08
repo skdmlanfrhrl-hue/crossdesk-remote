@@ -2,6 +2,7 @@ mod host_server;
 mod lan_discovery;
 mod os_bridge;
 mod protocol;
+mod saved_pcs_store;
 mod trusted_store;
 mod wol;
 
@@ -22,7 +23,8 @@ use crate::os_bridge::{
     check_permissions as os_check_permissions, current_os_name, get_clipboard_text,
     set_clipboard_text,
 };
-use crate::protocol::{DeviceInfo, PeerInfo, PermissionStatus};
+use crate::protocol::{DeviceInfo, PeerInfo, PermissionStatus, SavedPcRecord};
+use crate::saved_pcs_store::SavedPcsStore;
 use crate::trusted_store::{TrustedClientView, TrustedStore};
 use crate::wol::{get_primary_mac_address, send_wol_packet};
 
@@ -33,11 +35,13 @@ struct AppState {
     device_name: String,
     lan_ip: String,
     mac_address: Option<String>,
+    download_dir: PathBuf,
     pin: Arc<Mutex<String>>,
     host_port: Arc<Mutex<u16>>,
     host_control: Arc<Mutex<Option<Arc<HostControl>>>>,
     lan_discovery: Arc<LanDiscovery>,
     trusted_store: Arc<TrustedStore>,
+    saved_pcs_store: Arc<SavedPcsStore>,
 }
 
 fn generate_pin() -> String {
@@ -130,6 +134,7 @@ async fn start_host(state: State<'_, AppState>) -> Result<DeviceInfo, String> {
         state.device_name.clone(),
         Arc::clone(&state.pin),
         Arc::clone(&state.trusted_store),
+        state.download_dir.clone(),
     )
     .await?;
 
@@ -201,6 +206,35 @@ fn send_wol(mac_address: String) -> Result<(), String> {
     send_wol_packet(&mac_address)
 }
 
+#[tauri::command]
+fn list_saved_pcs(state: State<'_, AppState>) -> Vec<SavedPcRecord> {
+    state.saved_pcs_store.list()
+}
+
+#[tauri::command]
+fn upsert_saved_pc(state: State<'_, AppState>, record: SavedPcRecord) -> Vec<SavedPcRecord> {
+    state.saved_pcs_store.upsert(record)
+}
+
+#[tauri::command]
+fn set_saved_pc_nickname(
+    state: State<'_, AppState>,
+    device_id: String,
+    nickname: Option<String>,
+) -> Vec<SavedPcRecord> {
+    state.saved_pcs_store.set_nickname(&device_id, nickname)
+}
+
+#[tauri::command]
+fn remove_saved_pc(state: State<'_, AppState>, device_id: String) -> Vec<SavedPcRecord> {
+    state.saved_pcs_store.remove(&device_id)
+}
+
+#[tauri::command]
+fn migrate_saved_pcs(state: State<'_, AppState>, items: Vec<SavedPcRecord>) -> Vec<SavedPcRecord> {
+    state.saved_pcs_store.merge_if_empty(items)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let show_main_window = |app: &tauri::AppHandle| {
@@ -237,6 +271,10 @@ pub fn run() {
                 .path()
                 .app_data_dir()
                 .unwrap_or_else(|_| std::env::temp_dir().join("crossdesk"));
+            let download_dir = app
+                .path()
+                .download_dir()
+                .unwrap_or_else(|_| app_dir.join("downloads"));
             let device_id = load_or_create_device_id(&app_dir);
             let device_name = detect_device_name();
             let lan_ip = detect_lan_ip();
@@ -246,17 +284,20 @@ pub fn run() {
                     .expect("Failed to initialize LAN mDNS discovery"),
             );
             let trusted_store = Arc::new(TrustedStore::load(app_dir.join("trusted_clients.json")));
+            let saved_pcs_store = Arc::new(SavedPcsStore::load(app_dir.join("saved_pcs.json")));
 
             app.manage(AppState {
                 device_id,
                 device_name,
                 lan_ip,
                 mac_address,
+                download_dir,
                 pin: Arc::new(Mutex::new(generate_pin())),
                 host_port: Arc::new(Mutex::new(DEFAULT_HOST_PORT)),
                 host_control: Arc::new(Mutex::new(None)),
                 lan_discovery,
                 trusted_store,
+                saved_pcs_store,
             });
 
             // Build system tray icon & menu
@@ -321,6 +362,11 @@ pub fn run() {
             get_clipboard,
             set_clipboard,
             send_wol,
+            list_saved_pcs,
+            upsert_saved_pc,
+            set_saved_pc_nickname,
+            remove_saved_pc,
+            migrate_saved_pcs,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
