@@ -13,6 +13,7 @@ use crate::os_bridge::{
 };
 use crate::protocol::{ClientMessage, HostMessage};
 use crate::trusted_store::TrustedStore;
+use crate::wol::get_primary_mac_address;
 
 pub struct HostControl {
     running: Arc<AtomicBool>,
@@ -157,6 +158,7 @@ async fn handle_client(
         os: current_os_name().to_string(),
         width: screen_w,
         height: screen_h,
+        mac_address: get_primary_mac_address(),
         issued_trust_token,
     })
     .unwrap_or_default();

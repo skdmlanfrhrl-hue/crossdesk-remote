@@ -7,6 +7,7 @@ pub struct DeviceInfo {
     pub device_name: String,
     pub os: String,
     pub lan_ip: String,
+    pub mac_address: Option<String>,
     pub host_port: u16,
     pub pin: String,
     pub host_running: bool,
@@ -102,6 +103,8 @@ pub enum HostMessage {
         os: String,
         width: u32,
         height: u32,
+        #[serde(skip_serializing_if = "Option::is_none", rename = "macAddress")]
+        mac_address: Option<String>,
         #[serde(skip_serializing_if = "Option::is_none", rename = "issuedTrustToken")]
         issued_trust_token: Option<String>,
     },

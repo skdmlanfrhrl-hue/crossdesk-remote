@@ -19,6 +19,7 @@ interface AuthMeta {
   os: string;
   width: number;
   height: number;
+  macAddress?: string;
   issuedTrustToken?: string;
 }
 
@@ -50,6 +51,7 @@ function handleIncomingPayload(
           os: msg.os,
           width: msg.width,
           height: msg.height,
+          macAddress: msg.macAddress,
           issuedTrustToken: msg.issuedTrustToken,
         });
       } else if (msg.type === 'auth-err') {
@@ -105,6 +107,7 @@ export function connectLanDirect(
             remoteOs: meta.os,
             width: meta.width,
             height: meta.height,
+            macAddress: meta.macAddress,
             issuedTrustToken: meta.issuedTrustToken,
             sendControl: (payload) => {
               if (ws.readyState === WebSocket.OPEN) {
@@ -140,6 +143,9 @@ export class WanSignalingClient {
   private hostPc: RTCPeerConnection | null = null;
   private localBridgeWs: WebSocket | null = null;
   private deviceInfo: DeviceInfo;
+  private pingTimer: number | null = null;
+  private reconnectTimer: number | null = null;
+  private manualDisconnect = false;
 
   constructor(deviceInfo: DeviceInfo) {
     this.deviceInfo = deviceInfo;
@@ -151,8 +157,19 @@ export class WanSignalingClient {
     onIncomingRequest: (fromId: string, fromName: string, accept: () => void, reject: () => void) => void,
   ) {
     this.disconnect();
+    this.manualDisconnect = false;
     const ws = new WebSocket(signalingUrl);
     this.ws = ws;
+
+    const scheduleReconnect = () => {
+      if (this.manualDisconnect || this.reconnectTimer !== null) return;
+      this.reconnectTimer = window.setTimeout(() => {
+        this.reconnectTimer = null;
+        if (!this.manualDisconnect) {
+          this.connect(signalingUrl, onStateChange, onIncomingRequest);
+        }
+      }, 5000);
+    };
 
     ws.onopen = () => {
       ws.send(
@@ -164,6 +181,13 @@ export class WanSignalingClient {
         }),
       );
       onStateChange(true);
+
+      if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
+      this.pingTimer = window.setInterval(() => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'ping' }));
+        }
+      }, 30000);
     };
 
     ws.onmessage = async (ev) => {
@@ -206,11 +230,22 @@ export class WanSignalingClient {
         await this.handleHostOffer(msg.fromId, msg.payload.sdp);
       } else if (msg.type === 'signal' && msg.payload?.candidate && this.hostPc) {
         await this.hostPc.addIceCandidate(msg.payload.candidate).catch(() => {});
+      } else if (msg.type === 'wol-relay' && msg.macAddress) {
+        await invoke('send_wol', { macAddress: msg.macAddress }).catch(() => {});
       }
     };
 
-    ws.onclose = () => onStateChange(false);
-    ws.onerror = () => onStateChange(false);
+    ws.onclose = () => {
+      if (this.pingTimer !== null) {
+        window.clearInterval(this.pingTimer);
+        this.pingTimer = null;
+      }
+      onStateChange(false);
+      scheduleReconnect();
+    };
+    ws.onerror = () => {
+      onStateChange(false);
+    };
   }
 
   private async handleHostOffer(remoteId: string, offer: RTCSessionDescriptionInit) {
@@ -374,6 +409,7 @@ export class WanSignalingClient {
               remoteOs: meta.os,
               width: meta.width,
               height: meta.height,
+              macAddress: meta.macAddress,
               issuedTrustToken: meta.issuedTrustToken,
               sendControl: (payload) => {
                 if (dc.readyState === 'open') {
@@ -410,7 +446,32 @@ export class WanSignalingClient {
     });
   }
 
+  sendWolRelay(targetId: string, macAddress: string, trustToken?: string): boolean {
+    if (!this.ws || this.ws.readyState !== WebSocket.OPEN) {
+      return false;
+    }
+    this.ws.send(
+      JSON.stringify({
+        type: 'wol-relay',
+        targetId,
+        fromId: this.deviceInfo.deviceId,
+        macAddress,
+        trustToken,
+      }),
+    );
+    return true;
+  }
+
   disconnect() {
+    this.manualDisconnect = true;
+    if (this.pingTimer !== null) {
+      window.clearInterval(this.pingTimer);
+      this.pingTimer = null;
+    }
+    if (this.reconnectTimer !== null) {
+      window.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
     this.localBridgeWs?.close();
     this.hostPc?.close();
     this.ws?.close();

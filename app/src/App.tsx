@@ -1,5 +1,10 @@
 import { useEffect, useRef, useState } from 'react';
 import { invoke } from '@tauri-apps/api/core';
+import {
+  disable as disableAutostart,
+  enable as enableAutostart,
+  isEnabled as isAutostartEnabled,
+} from '@tauri-apps/plugin-autostart';
 import { connectLanDirect, WanSignalingClient } from './network';
 import type {
   ActiveSession,
@@ -13,11 +18,12 @@ import './App.css';
 
 const SAVED_PCS_KEY = 'crossdesk_saved_pcs_v1';
 const SIGNALING_URL_KEY = 'crossdesk_signaling_url_v1';
+const DEFAULT_SIGNALING_URL = 'wss://crossdesk-signaling.onrender.com';
 
 function loadSignalingUrl(): string {
-  const saved = localStorage.getItem(SIGNALING_URL_KEY);
-  if (saved && saved.trim()) return saved;
-  return import.meta.env.VITE_SIGNALING_URL || 'ws://localhost:8787';
+  const saved = localStorage.getItem(SIGNALING_URL_KEY)?.trim();
+  if (saved && saved !== 'ws://localhost:8787') return saved;
+  return import.meta.env.VITE_SIGNALING_URL || DEFAULT_SIGNALING_URL;
 }
 
 function loadSavedPcs(): SavedPc[] {
@@ -59,6 +65,7 @@ export function App() {
   const [statusText, setStatusText] = useState('');
   const [errorText, setErrorText] = useState('');
   const [mapCmdToCtrl, setMapCmdToCtrl] = useState(true);
+  const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [qualityPreset, setQualityPreset] = useState<'standard' | 'high' | 'ultra'>('high');
   const [incomingRequest, setIncomingRequest] = useState<{
     fromId: string;
@@ -89,6 +96,7 @@ export function App() {
         setDevice(info);
         const perms = await invoke<PermissionStatus>('check_permissions');
         setPermissions(perms);
+        setAutostartEnabled(await isAutostartEnabled().catch(() => false));
         await refreshTrustedClients();
         const client = new WanSignalingClient(info);
         wanClientRef.current = client;
@@ -138,6 +146,7 @@ export function App() {
         os: active.remoteOs,
         lastIp: ip ?? existing?.lastIp,
         lastPort: port ?? existing?.lastPort,
+        macAddress: active.macAddress ?? existing?.macAddress,
         trustToken: nextToken,
       };
       const next = [updatedEntry, ...prev.filter((p) => p.deviceId !== active.remoteDeviceId)];
@@ -152,6 +161,43 @@ export function App() {
       persistSavedPcs(next);
       return next;
     });
+  };
+
+  const handleWakePc = async (pc: SavedPc) => {
+    if (!pc.macAddress) {
+      setErrorText('이 기기의 MAC 주소가 아직 저장되지 않았습니다. 한 번 연결하면 자동 저장됩니다.');
+      return;
+    }
+    setErrorText('');
+    try {
+      await invoke('send_wol', { macAddress: pc.macAddress });
+      const relayed = wanClientRef.current?.sendWolRelay(
+        pc.deviceId,
+        pc.macAddress,
+        pc.trustToken,
+      );
+      setStatusText(
+        relayed
+          ? `${pc.deviceName}에 깨우기 신호(LAN + 외부망 브릿지)를 보냈습니다.`
+          : `${pc.deviceName}에 Wake-on-LAN 깨우기 신호를 보냈습니다.`,
+      );
+    } catch (e) {
+      setErrorText(String(e));
+    }
+  };
+
+  const toggleAutostart = async (checked: boolean) => {
+    setErrorText('');
+    try {
+      if (checked) {
+        await enableAutostart();
+      } else {
+        await disableAutostart();
+      }
+      setAutostartEnabled(checked);
+    } catch (e) {
+      setErrorText(`자동 실행 설정 실패: ${String(e)}`);
+    }
   };
 
   const toggleHost = async () => {
@@ -513,6 +559,11 @@ export function App() {
                       <button className="btn-primary" onClick={() => handleOneClickConnect(pc)}>
                         원클릭 연결
                       </button>
+                      {pc.macAddress && (
+                        <button onClick={() => handleWakePc(pc)} title={`MAC: ${pc.macAddress}`}>
+                          PC 깨우기
+                        </button>
+                      )}
                       <button onClick={() => removeSavedPc(pc.deviceId)}>삭제</button>
                     </div>
                   </div>
@@ -543,6 +594,20 @@ export function App() {
                   {device.lanIp}:{device.hostPort} ({device.os})
                 </span>
               </div>
+              {device.macAddress && (
+                <div>
+                  <span className="label">MAC 주소</span>
+                  <span className="mono">{device.macAddress}</span>
+                </div>
+              )}
+              <label className="toggle-label">
+                <input
+                  type="checkbox"
+                  checked={autostartEnabled}
+                  onChange={(e) => toggleAutostart(e.target.checked)}
+                />
+                컴퓨터 켤 때 CrossDesk 자동 실행
+              </label>
               <button
                 className={device.hostRunning ? 'btn-danger' : 'btn-primary'}
                 onClick={toggleHost}

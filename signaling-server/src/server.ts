@@ -12,6 +12,7 @@ type SignalMessage =
   | { type: 'register'; deviceId: string; deviceName: string; os: string }
   | { type: 'connect-request'; targetId: string; fromId: string; fromName: string; trustToken?: string }
   | { type: 'signal'; targetId: string; fromId: string; payload: unknown }
+  | { type: 'wol-relay'; targetId: string; fromId: string; macAddress: string; trustToken?: string }
   | { type: 'ping' };
 
 const PORT = Number(process.env.PORT ?? 8787);
@@ -65,6 +66,18 @@ wss.on('connection', (ws) => {
         ws,
       });
       sendJson(ws, { type: 'registered', deviceId: msg.deviceId });
+      return;
+    }
+
+    if (msg.type === 'wol-relay') {
+      let relayed = 0;
+      for (const [id, peer] of devices.entries()) {
+        if (id !== msg.fromId && id !== msg.targetId) {
+          sendJson(peer.ws, msg);
+          relayed += 1;
+        }
+      }
+      sendJson(ws, { type: 'wol-relayed', count: relayed });
       return;
     }
 

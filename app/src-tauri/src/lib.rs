@@ -3,6 +3,7 @@ mod lan_discovery;
 mod os_bridge;
 mod protocol;
 mod trusted_store;
+mod wol;
 
 use std::fs;
 use std::path::PathBuf;
@@ -19,6 +20,7 @@ use crate::os_bridge::{
 };
 use crate::protocol::{DeviceInfo, PeerInfo, PermissionStatus};
 use crate::trusted_store::{TrustedClientView, TrustedStore};
+use crate::wol::{get_primary_mac_address, send_wol_packet};
 
 const DEFAULT_HOST_PORT: u16 = 47832;
 
@@ -26,6 +28,7 @@ struct AppState {
     device_id: String,
     device_name: String,
     lan_ip: String,
+    mac_address: Option<String>,
     pin: Arc<Mutex<String>>,
     host_port: Arc<Mutex<u16>>,
     host_control: Arc<Mutex<Option<Arc<HostControl>>>>,
@@ -86,6 +89,7 @@ fn get_device_info(state: State<'_, AppState>) -> DeviceInfo {
         device_name: state.device_name.clone(),
         os: current_os_name().to_string(),
         lan_ip: state.lan_ip.clone(),
+        mac_address: state.mac_address.clone(),
         host_port,
         pin,
         host_running,
@@ -188,10 +192,19 @@ fn set_clipboard(text: String) -> Result<(), String> {
     set_clipboard_text(&text)
 }
 
+#[tauri::command]
+fn send_wol(mac_address: String) -> Result<(), String> {
+    send_wol_packet(&mac_address)
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_autostart::init(
+            tauri_plugin_autostart::MacosLauncher::LaunchAgent,
+            None,
+        ))
         .setup(|app| {
             let app_dir = app
                 .path()
@@ -200,6 +213,7 @@ pub fn run() {
             let device_id = load_or_create_device_id(&app_dir);
             let device_name = detect_device_name();
             let lan_ip = detect_lan_ip();
+            let mac_address = get_primary_mac_address();
             let lan_discovery = Arc::new(
                 LanDiscovery::new(device_id.clone())
                     .expect("Failed to initialize LAN mDNS discovery"),
@@ -210,6 +224,7 @@ pub fn run() {
                 device_id,
                 device_name,
                 lan_ip,
+                mac_address,
                 pin: Arc::new(Mutex::new(generate_pin())),
                 host_port: Arc::new(Mutex::new(DEFAULT_HOST_PORT)),
                 host_control: Arc::new(Mutex::new(None)),
@@ -230,6 +245,7 @@ pub fn run() {
             verify_trusted_client,
             get_clipboard,
             set_clipboard,
+            send_wol,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

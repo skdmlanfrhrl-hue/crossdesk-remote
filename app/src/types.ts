@@ -3,6 +3,7 @@ export interface DeviceInfo {
   deviceName: string;
   os: string;
   lanIp: string;
+  macAddress?: string;
   hostPort: number;
   pin: string;
   hostRunning: boolean;
@@ -22,6 +23,7 @@ export interface SavedPc {
   os: string;
   lastIp?: string;
   lastPort?: number;
+  macAddress?: string;
   trustToken: string;
 }
 
@@ -46,6 +48,7 @@ export interface ActiveSession {
   remoteOs: string;
   width: number;
   height: number;
+  macAddress?: string;
   issuedTrustToken?: string;
   sendControl: (payload: Record<string, unknown>) => void;
   close: () => void;
