@@ -77,12 +77,19 @@ export function App() {
     let timer: number | undefined;
     (async () => {
       try {
-        const info = await refreshDeviceInfo();
+        const info = await invoke<DeviceInfo>('start_host');
+        setDevice(info);
         const perms = await invoke<PermissionStatus>('check_permissions');
         setPermissions(perms);
         await refreshTrustedClients();
         wanClientRef.current = new WanSignalingClient(info);
       } catch (e) {
+        try {
+          const fallback = await refreshDeviceInfo();
+          wanClientRef.current = new WanSignalingClient(fallback);
+        } catch {
+          // ignore
+        }
         setErrorText(String(e));
       }
     })();
