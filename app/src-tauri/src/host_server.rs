@@ -11,7 +11,7 @@ use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Notify};
+use tokio::sync::{mpsc, watch, Notify};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 use crate::os_bridge::{
@@ -221,6 +221,7 @@ async fn handle_client(
     });
 
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
+    let (frame_tx, mut frame_rx) = watch::channel::<Option<Vec<u8>>>(None);
     let session_active = Arc::new(AtomicBool::new(true));
     let stream_max_width = Arc::new(AtomicU32::new(2240));
     let stream_quality = Arc::new(AtomicU8::new(85));
@@ -228,14 +229,13 @@ async fn handle_client(
     let last_clipboard = Arc::new(Mutex::new(get_clipboard_text().unwrap_or_default()));
     let mut pending_uploads: HashMap<String, (String, PathBuf, fs::File)> = HashMap::new();
 
-    // Screen capture loop (skips identical frames to save bandwidth)
+    // Screen capture loop (skips identical frames and keeps only the latest frame to prevent bufferbloat)
     let capture_active = Arc::clone(&session_active);
     let capture_host_running = Arc::clone(&host_running);
     let capture_max_w = Arc::clone(&stream_max_width);
     let capture_quality = Arc::clone(&stream_quality);
     let capture_fps = Arc::clone(&stream_fps);
     let capture_monitor = Arc::clone(&selected_monitor);
-    let frame_tx = out_tx.clone();
     tokio::spawn(async move {
         let mut last_hash: u64 = 0;
         let mut skipped_count: u8 = 0;
@@ -256,7 +256,7 @@ async fn handle_client(
                 }
                 last_hash = h;
                 skipped_count = 0;
-                let _ = frame_tx.try_send(Message::Binary(jpeg.into()));
+                let _ = frame_tx.send(Some(jpeg));
             }
         }
     });
@@ -296,17 +296,33 @@ async fn handle_client(
         }
     });
 
-    // Forward outbound messages to WebSocket
+    // Forward outbound messages to WebSocket (prioritize control/ping over video frames)
     let writer_active = Arc::clone(&session_active);
     let writer_task = tokio::spawn(async move {
         while writer_active.load(Ordering::SeqCst) {
-            match out_rx.recv().await {
-                Some(msg) => {
-                    if ws_tx.send(msg).await.is_err() {
-                        break;
+            tokio::select! {
+                biased;
+                msg = out_rx.recv() => {
+                    match msg {
+                        Some(m) => {
+                            if ws_tx.send(m).await.is_err() {
+                                break;
+                            }
+                        }
+                        None => break,
                     }
                 }
-                None => break,
+                changed = frame_rx.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                    let latest = frame_rx.borrow_and_update().clone();
+                    if let Some(jpeg) = latest {
+                        if ws_tx.send(Message::Binary(jpeg.into())).await.is_err() {
+                            break;
+                        }
+                    }
+                }
             }
         }
     });
