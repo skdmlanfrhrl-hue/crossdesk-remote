@@ -1,6 +1,6 @@
 use arboard::Clipboard;
 use enigo::{Axis, Button, Coordinate, Direction, Enigo, Key, Keyboard, Mouse, Settings};
-use image::{codecs::jpeg::JpegEncoder, imageops::FilterType, DynamicImage};
+use image::{codecs::jpeg::JpegEncoder, imageops::FilterType};
 use xcap::Monitor;
 
 use crate::protocol::{
@@ -87,20 +87,27 @@ pub fn monitor_bounds(monitor_index: usize) -> Result<(i32, i32, u32, u32), Stri
     Ok((x, y, w, h))
 }
 
-/// Captures the selected display, downscales if wider than `max_width`, and encodes as JPEG.
-pub fn capture_monitor_jpeg(
-    monitor_index: usize,
+pub fn get_monitor_handle(monitor_index: usize) -> Result<Monitor, String> {
+    let monitors = Monitor::all().map_err(|e| format!("Monitor::all failed: {e}"))?;
+    monitors
+        .into_iter()
+        .nth(monitor_index)
+        .or_else(|| {
+            Monitor::all()
+                .ok()
+                .and_then(|v| v.into_iter().find(|m| m.is_primary().unwrap_or(false)))
+        })
+        .or_else(|| Monitor::all().ok().and_then(|v| v.into_iter().next()))
+        .ok_or_else(|| "No monitors available".to_string())
+}
+
+/// Captures from a cached `Monitor` handle, resizes before RGB conversion to minimize copies, and encodes as JPEG.
+pub fn capture_from_monitor(
+    target: &Monitor,
     max_width: u32,
     quality: u8,
     fast_resize: bool,
 ) -> Result<(Vec<u8>, u32, u32), String> {
-    let monitors = Monitor::all().map_err(|e| format!("Monitor::all failed: {e}"))?;
-    let target = monitors
-        .get(monitor_index)
-        .or_else(|| monitors.iter().find(|m| m.is_primary().unwrap_or(false)))
-        .or_else(|| monitors.first())
-        .ok_or_else(|| "No monitors available".to_string())?;
-
     let rgba = target
         .capture_image()
         .map_err(|e| format!("Screen capture failed: {e}"))?;
@@ -108,28 +115,33 @@ pub fn capture_monitor_jpeg(
     let orig_w = rgba.width();
     let orig_h = rgba.height();
 
-    let rgb_img = DynamicImage::ImageRgba8(rgba).to_rgb8();
-    let resized = if orig_w > max_width {
+    let (rgb_bytes, out_w, out_h) = if orig_w > max_width {
         let target_h = ((orig_h as f64) * (max_width as f64 / orig_w as f64)).round() as u32;
         let filter = if fast_resize {
             FilterType::Triangle
         } else {
             FilterType::CatmullRom
         };
-        image::imageops::resize(&rgb_img, max_width, target_h.max(1), filter)
+        let resized_rgba = image::imageops::resize(&rgba, max_width, target_h.max(1), filter);
+        let w = resized_rgba.width();
+        let h = resized_rgba.height();
+        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+        for px in resized_rgba.as_raw().chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        (rgb, w, h)
     } else {
-        rgb_img
+        let mut rgb = Vec::with_capacity((orig_w * orig_h * 3) as usize);
+        for px in rgba.as_raw().chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        (rgb, orig_w, orig_h)
     };
 
     let mut buf = Vec::with_capacity(96 * 1024);
     let mut encoder = JpegEncoder::new_with_quality(&mut buf, quality);
     encoder
-        .encode(
-            resized.as_raw(),
-            resized.width(),
-            resized.height(),
-            image::ExtendedColorType::Rgb8,
-        )
+        .encode(&rgb_bytes, out_w, out_h, image::ExtendedColorType::Rgb8)
         .map_err(|e| format!("JPEG encode failed: {e}"))?;
 
     Ok((buf, orig_w, orig_h))

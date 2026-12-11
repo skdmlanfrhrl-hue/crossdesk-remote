@@ -68,6 +68,7 @@ export function App() {
   const [session, setSession] = useState<ActiveSession | null>(null);
   const [selectedMonitor, setSelectedMonitor] = useState(0);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
+  const [actualFps, setActualFps] = useState<number>(0);
   const [viewerNotice, setViewerNotice] = useState('');
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isDragOver, setIsDragOver] = useState(false);
@@ -98,6 +99,7 @@ export function App() {
   const manualCloseRef = useRef(false);
   const lastRemoteClipRef = useRef<string>('');
   const activeTargetPcRef = useRef<SavedPc | null>(null);
+  const frameCounterRef = useRef(0);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const downloadQueueRef = useRef<Promise<void>>(Promise.resolve());
   const downloadsRef = useRef<
@@ -236,17 +238,26 @@ export function App() {
     };
   }, []);
 
-  // Periodic RTT ping when session is active
+  // Periodic RTT ping & FPS counter when session is active
   useEffect(() => {
     if (!session) {
       setLatencyMs(null);
+      setActualFps(0);
+      frameCounterRef.current = 0;
       return;
     }
     const pingTimer = window.setInterval(() => {
       session.sendControl({ type: 'ping', ts: Date.now() });
     }, 2500);
+    const fpsTimer = window.setInterval(() => {
+      setActualFps(frameCounterRef.current);
+      frameCounterRef.current = 0;
+    }, 1000);
     session.sendControl({ type: 'ping', ts: Date.now() });
-    return () => window.clearInterval(pingTimer);
+    return () => {
+      window.clearInterval(pingTimer);
+      window.clearInterval(fpsTimer);
+    };
   }, [session]);
 
   const saveOrUpdatePc = async (active: ActiveSession, ip?: string, port?: number) => {
@@ -371,6 +382,7 @@ export function App() {
   };
 
   const drawFrame = (bmp: ImageBitmap) => {
+    frameCounterRef.current += 1;
     const canvas = canvasRef.current;
     if (!canvas) {
       bmp.close();
@@ -667,6 +679,7 @@ export function App() {
             </span>
             <strong>{session.remoteName}</strong>
             {latencyMs !== null && <span className="latency-pill">{latencyMs}ms</span>}
+            <span className="latency-pill">{actualFps} fps</span>
             {viewerNotice && <span className="status-pill">{viewerNotice}</span>}
           </div>
           <div className="viewer-actions">
@@ -712,12 +725,19 @@ export function App() {
               onChange={(e) => {
                 const fps = Number(e.target.value) as 15 | 30 | 60;
                 setFpsPreset(fps);
-                const cfg =
+                let nextPreset = qualityPreset;
+                let cfg =
                   qualityPreset === 'ultra'
                     ? { maxWidth: 3840, quality: 92 }
                     : qualityPreset === 'standard'
                       ? { maxWidth: 1600, quality: 72 }
                       : { maxWidth: 2240, quality: 85 };
+                if (fps === 60) {
+                  nextPreset = 'standard';
+                  setQualityPreset('standard');
+                  cfg = { maxWidth: 1440, quality: 70 };
+                }
+                void nextPreset;
                 session.sendControl({ type: 'set-quality', ...cfg, fps });
               }}
             >

@@ -15,8 +15,8 @@ use tokio::sync::{mpsc, watch, Notify};
 use tokio_tungstenite::{accept_async, tungstenite::Message};
 
 use crate::os_bridge::{
-    capture_monitor_jpeg, current_os_name, get_clipboard_text, list_monitors, monitor_bounds,
-    InputInjector,
+    capture_from_monitor, current_os_name, get_clipboard_text, get_monitor_handle, list_monitors,
+    monitor_bounds, InputInjector,
 };
 use crate::protocol::{decode_base64, encode_base64, ClientMessage, HostMessage, RemoteFileEntry};
 use crate::trusted_store::TrustedStore;
@@ -229,44 +229,50 @@ async fn handle_client(
     let last_clipboard = Arc::new(Mutex::new(get_clipboard_text().unwrap_or_default()));
     let mut pending_uploads: HashMap<String, (String, PathBuf, fs::File)> = HashMap::new();
 
-    // Screen capture loop (interval-scheduled, skips identical frames, keeps latest 1 frame)
+    // Dedicated capture thread with cached Monitor handle for minimal per-frame overhead
     let capture_active = Arc::clone(&session_active);
     let capture_host_running = Arc::clone(&host_running);
     let capture_max_w = Arc::clone(&stream_max_width);
     let capture_quality = Arc::clone(&stream_quality);
     let capture_fps = Arc::clone(&stream_fps);
     let capture_monitor = Arc::clone(&selected_monitor);
-    tokio::spawn(async move {
+    std::thread::spawn(move || {
         let mut last_hash: u64 = 0;
         let mut skipped_count: u8 = 0;
-        let mut current_fps = capture_fps.load(Ordering::Relaxed).clamp(4, 60);
-        let mut ticker = tokio::time::interval(Duration::from_millis((1000 / current_fps as u64).max(16)));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let mut cached_idx: Option<usize> = None;
+        let mut cached_mon = None;
 
         while capture_active.load(Ordering::SeqCst) && capture_host_running.load(Ordering::SeqCst) {
-            ticker.tick().await;
+            let start = std::time::Instant::now();
             let desired_fps = capture_fps.load(Ordering::Relaxed).clamp(4, 60);
-            if desired_fps != current_fps {
-                current_fps = desired_fps;
-                ticker = tokio::time::interval(Duration::from_millis((1000 / current_fps as u64).max(16)));
-                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            let mon_idx = capture_monitor.load(Ordering::Relaxed);
+            if cached_idx != Some(mon_idx) || cached_mon.is_none() {
+                cached_mon = get_monitor_handle(mon_idx).ok();
+                cached_idx = Some(mon_idx);
             }
-            let mw = capture_max_w.load(Ordering::Relaxed);
-            let q = capture_quality.load(Ordering::Relaxed);
-            let mon = capture_monitor.load(Ordering::Relaxed);
-            let fast_resize = mw < 3000;
-            let res = tokio::task::spawn_blocking(move || capture_monitor_jpeg(mon, mw, q, fast_resize)).await;
-            if let Ok(Ok((jpeg, _, _))) = res {
-                let mut hasher = DefaultHasher::new();
-                jpeg.hash(&mut hasher);
-                let h = hasher.finish();
-                if h == last_hash && skipped_count < current_fps {
-                    skipped_count += 1;
-                    continue;
+
+            if let Some(ref mon) = cached_mon {
+                let mw = capture_max_w.load(Ordering::Relaxed);
+                let q = capture_quality.load(Ordering::Relaxed);
+                let fast_resize = mw < 3000;
+                if let Ok((jpeg, _, _)) = capture_from_monitor(mon, mw, q, fast_resize) {
+                    let mut hasher = DefaultHasher::new();
+                    jpeg.hash(&mut hasher);
+                    let h = hasher.finish();
+                    if h != last_hash || skipped_count >= desired_fps {
+                        last_hash = h;
+                        skipped_count = 0;
+                        let _ = frame_tx.send(Some(jpeg));
+                    } else {
+                        skipped_count += 1;
+                    }
                 }
-                last_hash = h;
-                skipped_count = 0;
-                let _ = frame_tx.send(Some(jpeg));
+            }
+
+            let target_frame_time = Duration::from_millis((1000 / desired_fps as u64).max(16));
+            let elapsed = start.elapsed();
+            if elapsed < target_frame_time {
+                std::thread::sleep(target_frame_time - elapsed);
             }
         }
     });
