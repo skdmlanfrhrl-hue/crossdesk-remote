@@ -118,7 +118,11 @@ pub fn capture_from_monitor(
     let (rgb_bytes, out_w, out_h) = if orig_w > max_width {
         let target_h = ((orig_h as f64) * (max_width as f64 / orig_w as f64)).round() as u32;
         let filter = if fast_resize {
-            FilterType::Triangle
+            if max_width <= 1600 {
+                FilterType::Nearest
+            } else {
+                FilterType::Triangle
+            }
         } else {
             FilterType::CatmullRom
         };
