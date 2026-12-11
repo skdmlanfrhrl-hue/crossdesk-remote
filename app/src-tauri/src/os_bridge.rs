@@ -92,6 +92,7 @@ pub fn capture_monitor_jpeg(
     monitor_index: usize,
     max_width: u32,
     quality: u8,
+    fast_resize: bool,
 ) -> Result<(Vec<u8>, u32, u32), String> {
     let monitors = Monitor::all().map_err(|e| format!("Monitor::all failed: {e}"))?;
     let target = monitors
@@ -110,7 +111,12 @@ pub fn capture_monitor_jpeg(
     let rgb_img = DynamicImage::ImageRgba8(rgba).to_rgb8();
     let resized = if orig_w > max_width {
         let target_h = ((orig_h as f64) * (max_width as f64 / orig_w as f64)).round() as u32;
-        image::imageops::resize(&rgb_img, max_width, target_h.max(1), FilterType::CatmullRom)
+        let filter = if fast_resize {
+            FilterType::Triangle
+        } else {
+            FilterType::CatmullRom
+        };
+        image::imageops::resize(&rgb_img, max_width, target_h.max(1), filter)
     } else {
         rgb_img
     };

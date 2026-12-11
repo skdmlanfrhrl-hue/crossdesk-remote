@@ -78,6 +78,7 @@ export function App() {
   const [mapCapsToHangul, setMapCapsToHangul] = useState(true);
   const [autostartEnabled, setAutostartEnabled] = useState(false);
   const [qualityPreset, setQualityPreset] = useState<'standard' | 'high' | 'ultra'>('high');
+  const [fpsPreset, setFpsPreset] = useState<15 | 30 | 60>(30);
 
   const [fileExplorerOpen, setFileExplorerOpen] = useState(false);
   const [remotePath, setRemotePath] = useState('');
@@ -698,12 +699,31 @@ export function App() {
                     : val === 'standard'
                       ? { maxWidth: 1600, quality: 72 }
                       : { maxWidth: 2240, quality: 85 };
-                session.sendControl({ type: 'set-quality', ...cfg });
+                session.sendControl({ type: 'set-quality', ...cfg, fps: fpsPreset });
               }}
             >
               <option value="standard">화질: 표준</option>
               <option value="high">화질: 고화질</option>
               <option value="ultra">화질: 원본</option>
+            </select>
+            <select
+              className="quality-select"
+              value={fpsPreset}
+              onChange={(e) => {
+                const fps = Number(e.target.value) as 15 | 30 | 60;
+                setFpsPreset(fps);
+                const cfg =
+                  qualityPreset === 'ultra'
+                    ? { maxWidth: 3840, quality: 92 }
+                    : qualityPreset === 'standard'
+                      ? { maxWidth: 1600, quality: 72 }
+                      : { maxWidth: 2240, quality: 85 };
+                session.sendControl({ type: 'set-quality', ...cfg, fps });
+              }}
+            >
+              <option value={15}>15 FPS (절약)</option>
+              <option value={30}>30 FPS (기본)</option>
+              <option value={60}>60 FPS (부드러움)</option>
             </select>
             <select
               className="quality-select"

@@ -225,11 +225,11 @@ async fn handle_client(
     let session_active = Arc::new(AtomicBool::new(true));
     let stream_max_width = Arc::new(AtomicU32::new(2240));
     let stream_quality = Arc::new(AtomicU8::new(85));
-    let stream_fps = Arc::new(AtomicU8::new(24));
+    let stream_fps = Arc::new(AtomicU8::new(30));
     let last_clipboard = Arc::new(Mutex::new(get_clipboard_text().unwrap_or_default()));
     let mut pending_uploads: HashMap<String, (String, PathBuf, fs::File)> = HashMap::new();
 
-    // Screen capture loop (skips identical frames and keeps only the latest frame to prevent bufferbloat)
+    // Screen capture loop (interval-scheduled, skips identical frames, keeps latest 1 frame)
     let capture_active = Arc::clone(&session_active);
     let capture_host_running = Arc::clone(&host_running);
     let capture_max_w = Arc::clone(&stream_max_width);
@@ -239,18 +239,28 @@ async fn handle_client(
     tokio::spawn(async move {
         let mut last_hash: u64 = 0;
         let mut skipped_count: u8 = 0;
+        let mut current_fps = capture_fps.load(Ordering::Relaxed).clamp(4, 60);
+        let mut ticker = tokio::time::interval(Duration::from_millis((1000 / current_fps as u64).max(16)));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+
         while capture_active.load(Ordering::SeqCst) && capture_host_running.load(Ordering::SeqCst) {
-            let fps = capture_fps.load(Ordering::Relaxed).clamp(4, 30) as u64;
-            tokio::time::sleep(Duration::from_millis(1000 / fps)).await;
+            ticker.tick().await;
+            let desired_fps = capture_fps.load(Ordering::Relaxed).clamp(4, 60);
+            if desired_fps != current_fps {
+                current_fps = desired_fps;
+                ticker = tokio::time::interval(Duration::from_millis((1000 / current_fps as u64).max(16)));
+                ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            }
             let mw = capture_max_w.load(Ordering::Relaxed);
             let q = capture_quality.load(Ordering::Relaxed);
             let mon = capture_monitor.load(Ordering::Relaxed);
-            let res = tokio::task::spawn_blocking(move || capture_monitor_jpeg(mon, mw, q)).await;
+            let fast_resize = mw < 3000;
+            let res = tokio::task::spawn_blocking(move || capture_monitor_jpeg(mon, mw, q, fast_resize)).await;
             if let Ok(Ok((jpeg, _, _))) = res {
                 let mut hasher = DefaultHasher::new();
                 jpeg.hash(&mut hasher);
                 let h = hasher.finish();
-                if h == last_hash && skipped_count < 24 {
+                if h == last_hash && skipped_count < current_fps {
                     skipped_count += 1;
                     continue;
                 }
@@ -347,7 +357,7 @@ async fn handle_client(
                         stream_max_width.store(max_width.clamp(800, 3840), Ordering::Relaxed);
                         stream_quality.store(quality.clamp(40, 95), Ordering::Relaxed);
                         if let Some(f) = fps {
-                            stream_fps.store(f.clamp(4, 30), Ordering::Relaxed);
+                            stream_fps.store(f.clamp(4, 60), Ordering::Relaxed);
                         }
                     }
                     ClientMessage::SelectMonitor { index } => {
