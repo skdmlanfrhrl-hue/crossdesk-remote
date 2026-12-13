@@ -302,6 +302,7 @@ impl InputInjector {
             ClientMessage::Auth { .. }
             | ClientMessage::Ping { .. }
             | ClientMessage::SetQuality { .. }
+            | ClientMessage::SetCodec { .. }
             | ClientMessage::SelectMonitor { .. }
             | ClientMessage::FileUpload { .. }
             | ClientMessage::FileChunkStart { .. }

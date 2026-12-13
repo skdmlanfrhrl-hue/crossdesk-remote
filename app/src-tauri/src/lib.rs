@@ -4,6 +4,7 @@ mod os_bridge;
 mod protocol;
 mod saved_pcs_store;
 mod trusted_store;
+mod video_encoder;
 mod wol;
 
 use std::fs;

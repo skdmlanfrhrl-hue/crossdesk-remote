@@ -83,6 +83,8 @@ pub enum ClientMessage {
         remember_device: bool,
         #[serde(default, rename = "isLocalBridge")]
         is_local_bridge: bool,
+        #[serde(default, rename = "supportsH264")]
+        supports_h264: bool,
     },
     MouseMove {
         x: f64,
@@ -132,6 +134,9 @@ pub enum ClientMessage {
         quality: u8,
         #[serde(default)]
         fps: Option<u8>,
+    },
+    SetCodec {
+        codec: String,
     },
     SelectMonitor {
         index: usize,

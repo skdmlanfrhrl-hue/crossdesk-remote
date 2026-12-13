@@ -397,6 +397,22 @@ export function App() {
     bmp.close();
   };
 
+  const drawVideoFrame = (frame: VideoFrame) => {
+    frameCounterRef.current += 1;
+    const canvas = canvasRef.current;
+    if (!canvas) {
+      frame.close();
+      return;
+    }
+    if (canvas.width !== frame.displayWidth || canvas.height !== frame.displayHeight) {
+      canvas.width = frame.displayWidth;
+      canvas.height = frame.displayHeight;
+    }
+    const ctx = canvas.getContext('2d');
+    ctx?.drawImage(frame, 0, 0);
+    frame.close();
+  };
+
   const attemptSessionReconnect = async (pc: SavedPc) => {
     for (let attempt = 1; attempt <= 3; attempt += 1) {
       if (manualCloseRef.current) return;
@@ -415,6 +431,7 @@ export function App() {
 
   const makeViewerCallbacks = () => ({
     onFrame: drawFrame,
+    onVideoFrame: drawVideoFrame,
     onStatus: (s: string) => setStatusText(s),
     onError: (err: string) => setErrorText(err),
     onClipboardSync: (text: string) => {

@@ -20,6 +20,7 @@ use crate::os_bridge::{
 };
 use crate::protocol::{decode_base64, encode_base64, ClientMessage, HostMessage, RemoteFileEntry};
 use crate::trusted_store::TrustedStore;
+use crate::video_encoder::{compute_even_target_size, H264ScreenEncoder};
 use crate::wol::get_primary_mac_address;
 
 pub struct HostControl {
@@ -117,7 +118,7 @@ async fn handle_client(
         .ok_or_else(|| "Client disconnected before auth".to_string())?
         .map_err(|e| format!("WebSocket read error: {e}"))?;
 
-    let (auth_ok, issued_trust_token) = match first_msg {
+    let (auth_ok, issued_trust_token, client_supports_h264) = match first_msg {
         Message::Text(text) => match serde_json::from_str::<ClientMessage>(&text) {
             Ok(ClientMessage::Auth {
                 pin,
@@ -126,6 +127,7 @@ async fn handle_client(
                 trust_token,
                 remember_device,
                 is_local_bridge,
+                supports_h264,
             }) => {
                 let is_bridge_ok = is_local_bridge && addr.ip().is_loopback();
                 let is_token_ok = trust_token
@@ -142,14 +144,14 @@ async fn handle_client(
                         } else {
                             None
                         };
-                    (true, issued)
+                    (true, issued, supports_h264)
                 } else {
-                    (false, None)
+                    (false, None, false)
                 }
             }
-            _ => (false, None),
+            _ => (false, None, false),
         },
-        _ => (false, None),
+        _ => (false, None, false),
     };
 
     if !auth_ok {
@@ -223,18 +225,22 @@ async fn handle_client(
     let (out_tx, mut out_rx) = mpsc::channel::<Message>(64);
     let (frame_tx, mut frame_rx) = watch::channel::<Option<Vec<u8>>>(None);
     let session_active = Arc::new(AtomicBool::new(true));
-    let stream_max_width = Arc::new(AtomicU32::new(2240));
+    let stream_max_width = Arc::new(AtomicU32::new(1920));
     let stream_quality = Arc::new(AtomicU8::new(85));
     let stream_fps = Arc::new(AtomicU8::new(30));
+    let use_h264 = Arc::new(AtomicBool::new(client_supports_h264));
+    let force_idr = Arc::new(AtomicBool::new(true));
     let last_clipboard = Arc::new(Mutex::new(get_clipboard_text().unwrap_or_default()));
     let mut pending_uploads: HashMap<String, (String, PathBuf, fs::File)> = HashMap::new();
 
-    // Dedicated capture thread using continuous DXGI / ScreenCaptureKit video_recorder (no yellow border!)
+    // Dedicated capture thread using continuous DXGI / ScreenCaptureKit + OpenH264 (or JPEG fallback)
     let capture_active = Arc::clone(&session_active);
     let capture_host_running = Arc::clone(&host_running);
     let capture_max_w = Arc::clone(&stream_max_width);
     let capture_quality = Arc::clone(&stream_quality);
     let capture_fps = Arc::clone(&stream_fps);
+    let capture_h264 = Arc::clone(&use_h264);
+    let capture_force_idr = Arc::clone(&force_idr);
     let capture_monitor = Arc::clone(&selected_monitor);
     std::thread::spawn(move || {
         let mut last_hash: u64 = 0;
@@ -245,6 +251,7 @@ async fn handle_client(
             std::sync::mpsc::Receiver<xcap::Frame>,
         )> = None;
         let mut fallback_mon: Option<xcap::Monitor> = None;
+        let mut h264_enc: Option<H264ScreenEncoder> = None;
 
         while capture_active.load(Ordering::SeqCst) && capture_host_running.load(Ordering::SeqCst) {
             let start = std::time::Instant::now();
@@ -266,46 +273,80 @@ async fn handle_client(
                         }
                     }
                 }
+                h264_enc = None;
+                capture_force_idr.store(true, Ordering::Relaxed);
                 active_mon_idx = Some(mon_idx);
             }
 
             let mw = capture_max_w.load(Ordering::Relaxed);
             let q = capture_quality.load(Ordering::Relaxed);
             let fast_resize = mw < 3000;
+            let h264_enabled = capture_h264.load(Ordering::Relaxed);
 
-            let maybe_jpeg = if let Some((_, ref rx)) = recorder_pair {
+            if let Some((_, ref rx)) = recorder_pair {
                 if let Ok(first) = rx.recv_timeout(Duration::from_millis(80)) {
                     let latest = rx.try_iter().last().unwrap_or(first);
-                    encode_rgba_frame_to_jpeg(
-                        &latest.raw,
-                        latest.width,
-                        latest.height,
-                        mw,
-                        q,
-                        fast_resize,
-                    )
-                    .ok()
-                } else {
-                    None
+                    let mut hasher = DefaultHasher::new();
+                    latest.raw.hash(&mut hasher);
+                    let h = hasher.finish();
+                    let force_key = capture_force_idr.swap(false, Ordering::Relaxed);
+
+                    if h != last_hash || skipped_count >= desired_fps || force_key {
+                        last_hash = h;
+                        skipped_count = 0;
+
+                        if h264_enabled {
+                            let (tw, th) = compute_even_target_size(latest.width, latest.height, mw);
+                            let needs_reinit = h264_enc
+                                .as_ref()
+                                .map(|e| e.dimensions() != (tw, th))
+                                .unwrap_or(true);
+                            if needs_reinit {
+                                let bps = if q >= 85 {
+                                    5_000_000
+                                } else if q >= 70 {
+                                    3_000_000
+                                } else {
+                                    1_500_000
+                                };
+                                h264_enc = H264ScreenEncoder::new(tw, th, bps, desired_fps).ok();
+                            }
+                            if let Some(ref mut enc) = h264_enc {
+                                if force_key {
+                                    enc.force_keyframe();
+                                }
+                                if let Ok(Some(pkt)) =
+                                    enc.encode_rgba(&latest.raw, latest.width, latest.height)
+                                {
+                                    let _ = frame_tx.send(Some(pkt));
+                                }
+                            }
+                        } else if let Ok(jpeg) = encode_rgba_frame_to_jpeg(
+                            &latest.raw,
+                            latest.width,
+                            latest.height,
+                            mw,
+                            q,
+                            fast_resize,
+                        ) {
+                            let _ = frame_tx.send(Some(jpeg));
+                        }
+                    } else {
+                        skipped_count += 1;
+                    }
                 }
             } else if let Some(ref mon) = fallback_mon {
-                capture_from_monitor(mon, mw, q, fast_resize)
-                    .ok()
-                    .map(|(j, _, _)| j)
-            } else {
-                None
-            };
-
-            if let Some(jpeg) = maybe_jpeg {
-                let mut hasher = DefaultHasher::new();
-                jpeg.hash(&mut hasher);
-                let h = hasher.finish();
-                if h != last_hash || skipped_count >= desired_fps {
-                    last_hash = h;
-                    skipped_count = 0;
-                    let _ = frame_tx.send(Some(jpeg));
-                } else {
-                    skipped_count += 1;
+                if let Ok((jpeg, _, _)) = capture_from_monitor(mon, mw, q, fast_resize) {
+                    let mut hasher = DefaultHasher::new();
+                    jpeg.hash(&mut hasher);
+                    let h = hasher.finish();
+                    if h != last_hash || skipped_count >= desired_fps {
+                        last_hash = h;
+                        skipped_count = 0;
+                        let _ = frame_tx.send(Some(jpeg));
+                    } else {
+                        skipped_count += 1;
+                    }
                 }
             }
 
@@ -409,6 +450,12 @@ async fn handle_client(
                         if let Some(f) = fps {
                             stream_fps.store(f.clamp(4, 60), Ordering::Relaxed);
                         }
+                        force_idr.store(true, Ordering::Relaxed);
+                    }
+                    ClientMessage::SetCodec { codec } => {
+                        let want_h264 = codec == "h264";
+                        use_h264.store(want_h264, Ordering::Relaxed);
+                        force_idr.store(true, Ordering::Relaxed);
                     }
                     ClientMessage::SelectMonitor { index } => {
                         if let Ok((ox, oy, w, h)) = monitor_bounds(index) {

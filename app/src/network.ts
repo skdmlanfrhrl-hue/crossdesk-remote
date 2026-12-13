@@ -8,6 +8,7 @@ const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
 
 export interface ViewerCallbacks {
   onFrame: (bitmap: ImageBitmap) => void;
+  onVideoFrame?: (frame: VideoFrame) => void;
   onStatus: (status: string) => void;
   onError: (err: string) => void;
   onDisconnected: () => void;
@@ -33,18 +34,105 @@ interface AuthMeta {
   issuedTrustToken?: string;
 }
 
+class H264StreamDecoder {
+  private decoder: VideoDecoder | null = null;
+  private gotKeyframe = false;
+  private configured = false;
+  private failed = false;
+  private onFallback: () => void;
+  private onFrame: (frame: VideoFrame) => void;
+
+  constructor(onFrame: (frame: VideoFrame) => void, onFallback: () => void) {
+    this.onFrame = onFrame;
+    this.onFallback = onFallback;
+  }
+
+  feed(packet: Uint8Array) {
+    if (this.failed || typeof VideoDecoder === 'undefined' || packet.length <= 5) {
+      return;
+    }
+    const isKey = packet[0] === 0x01;
+    if (!this.gotKeyframe && !isKey) {
+      return;
+    }
+    if (isKey) {
+      this.gotKeyframe = true;
+    }
+
+    if (!this.decoder) {
+      try {
+        this.decoder = new VideoDecoder({
+          output: (frame) => this.onFrame(frame),
+          error: () => {
+            this.failed = true;
+            this.close();
+            this.onFallback();
+          },
+        });
+        this.decoder.configure({
+          codec: 'avc1.42001f',
+          optimizeForLatency: true,
+        });
+        this.configured = true;
+      } catch {
+        this.failed = true;
+        this.onFallback();
+        return;
+      }
+    }
+
+    if (this.configured && this.decoder.state === 'configured') {
+      try {
+        const nalData = packet.subarray(5);
+        const chunk = new EncodedVideoChunk({
+          type: isKey ? 'key' : 'delta',
+          timestamp: Math.round(performance.now() * 1000),
+          data: nalData,
+        });
+        this.decoder.decode(chunk);
+      } catch {
+        this.failed = true;
+        this.close();
+        this.onFallback();
+      }
+    }
+  }
+
+  close() {
+    if (this.decoder) {
+      try {
+        if (this.decoder.state !== 'closed') {
+          this.decoder.close();
+        }
+      } catch {
+        // ignore
+      }
+      this.decoder = null;
+    }
+    this.configured = false;
+    this.gotKeyframe = false;
+  }
+}
+
 function handleIncomingPayload(
   data: unknown,
   callbacks: ViewerCallbacks,
   onAuthOk: (meta: AuthMeta) => void,
+  h264Decoder?: H264StreamDecoder,
 ) {
   if (data instanceof Blob) {
-    createImageBitmap(data)
-      .then((bmp) => callbacks.onFrame(bmp))
+    data
+      .arrayBuffer()
+      .then((buf) => handleIncomingPayload(buf, callbacks, onAuthOk, h264Decoder))
       .catch(() => {});
     return;
   }
   if (data instanceof ArrayBuffer) {
+    const bytes = new Uint8Array(data);
+    if (bytes.length > 5 && (bytes[0] === 0x01 || bytes[0] === 0x02) && h264Decoder) {
+      h264Decoder.feed(bytes);
+      return;
+    }
     const blob = new Blob([data], { type: 'image/jpeg' });
     createImageBitmap(blob)
       .then((bmp) => callbacks.onFrame(bmp))
@@ -107,8 +195,16 @@ export function connectLanDirect(
 ): Promise<ActiveSession> {
   return new Promise((resolve, reject) => {
     const ws = new WebSocket(`ws://${ip}:${port}`);
-    ws.binaryType = 'blob';
+    ws.binaryType = 'arraybuffer';
     let settled = false;
+    const h264Decoder = new H264StreamDecoder(
+      (frame) => callbacks.onVideoFrame?.(frame),
+      () => {
+        if (ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({ type: 'set-codec', codec: 'jpeg' }));
+        }
+      },
+    );
 
     ws.onopen = () => {
       callbacks.onStatus('LAN 직접 인증 중...');
@@ -121,33 +217,42 @@ export function connectLanDirect(
           trustToken: options.trustToken,
           rememberDevice: options.rememberDevice ?? true,
           isLocalBridge: false,
+          supportsH264: typeof VideoDecoder !== 'undefined',
         }),
       );
     };
 
     ws.onmessage = (ev) => {
-      handleIncomingPayload(ev.data, callbacks, (meta) => {
-        if (!settled) {
-          settled = true;
-          resolve({
-            mode: 'lan',
-            remoteDeviceId: meta.deviceId,
-            remoteName: meta.deviceName,
-            remoteOs: meta.os,
-            width: meta.width,
-            height: meta.height,
-            monitors: meta.monitors,
-            macAddress: meta.macAddress,
-            issuedTrustToken: meta.issuedTrustToken,
-            sendControl: (payload) => {
-              if (ws.readyState === WebSocket.OPEN) {
-                ws.send(JSON.stringify(payload));
-              }
-            },
-            close: () => ws.close(),
-          });
-        }
-      });
+      handleIncomingPayload(
+        ev.data,
+        callbacks,
+        (meta) => {
+          if (!settled) {
+            settled = true;
+            resolve({
+              mode: 'lan',
+              remoteDeviceId: meta.deviceId,
+              remoteName: meta.deviceName,
+              remoteOs: meta.os,
+              width: meta.width,
+              height: meta.height,
+              monitors: meta.monitors,
+              macAddress: meta.macAddress,
+              issuedTrustToken: meta.issuedTrustToken,
+              sendControl: (payload) => {
+                if (ws.readyState === WebSocket.OPEN) {
+                  ws.send(JSON.stringify(payload));
+                }
+              },
+              close: () => {
+                h264Decoder.close();
+                ws.close();
+              },
+            });
+          }
+        },
+        h264Decoder,
+      );
     };
 
     ws.onerror = () => {
@@ -457,6 +562,24 @@ export class WanSignalingClient {
       let p2pTimeout: number | null = null;
       let relayTimeout: number | null = null;
       const pendingCandidates: RTCIceCandidateInit[] = [];
+      const h264Decoder = new H264StreamDecoder(
+        (frame) => callbacks.onVideoFrame?.(frame),
+        () => {
+          if (usingRelay && ws.readyState === WebSocket.OPEN) {
+            ws.send(
+              JSON.stringify({
+                type: 'relay-data',
+                targetId,
+                fromId: this.deviceInfo.deviceId,
+                isBinary: false,
+                data: JSON.stringify({ type: 'set-codec', codec: 'jpeg' }),
+              }),
+            );
+          } else if (dc.readyState === 'open') {
+            dc.send(JSON.stringify({ type: 'set-codec', codec: 'jpeg' }));
+          }
+        },
+      );
 
       const switchToRelay = () => {
         if (settled || usingRelay) return;
@@ -500,6 +623,7 @@ export class WanSignalingClient {
               trustToken: options.trustToken,
               rememberDevice: options.rememberDevice ?? true,
               isLocalBridge: false,
+              supportsH264: typeof VideoDecoder !== 'undefined',
             }),
           }),
         );
@@ -514,54 +638,60 @@ export class WanSignalingClient {
         }
         if (msg.type === 'relay-data' && msg.fromId === targetId && usingRelay) {
           const payload = msg.isBinary ? base64ToBuf(msg.data) : msg.data;
-          handleIncomingPayload(payload, callbacks, (meta) => {
-            if (!settled) {
-              settled = true;
-              if (relayTimeout !== null) {
-                window.clearTimeout(relayTimeout);
-                relayTimeout = null;
-              }
-              const sendRelayControl = (ctrl: Record<string, unknown>) => {
-                if (ws.readyState === WebSocket.OPEN) {
-                  ws.send(
-                    JSON.stringify({
-                      type: 'relay-data',
-                      targetId,
-                      fromId: this.deviceInfo.deviceId,
-                      isBinary: false,
-                      data: JSON.stringify(ctrl),
-                    }),
-                  );
+          handleIncomingPayload(
+            payload,
+            callbacks,
+            (meta) => {
+              if (!settled) {
+                settled = true;
+                if (relayTimeout !== null) {
+                  window.clearTimeout(relayTimeout);
+                  relayTimeout = null;
                 }
-              };
-              // Use lighter stream preset over relay to avoid saturating free server bandwidth
-              sendRelayControl({ type: 'set-quality', maxWidth: 1280, quality: 60, fps: 12 });
-              resolve({
-                mode: 'wan',
-                remoteDeviceId: meta.deviceId,
-                remoteName: meta.deviceName,
-                remoteOs: meta.os,
-                width: meta.width,
-                height: meta.height,
-                monitors: meta.monitors,
-                macAddress: meta.macAddress,
-                issuedTrustToken: meta.issuedTrustToken,
-                sendControl: sendRelayControl,
-                close: () => {
-                  cleanup();
+                const sendRelayControl = (ctrl: Record<string, unknown>) => {
                   if (ws.readyState === WebSocket.OPEN) {
                     ws.send(
                       JSON.stringify({
-                        type: 'relay-close',
+                        type: 'relay-data',
                         targetId,
                         fromId: this.deviceInfo.deviceId,
+                        isBinary: false,
+                        data: JSON.stringify(ctrl),
                       }),
                     );
                   }
-                },
-              });
-            }
-          });
+                };
+                // Use lighter stream preset over relay to avoid saturating free server bandwidth
+                sendRelayControl({ type: 'set-quality', maxWidth: 1280, quality: 60, fps: 12 });
+                resolve({
+                  mode: 'wan',
+                  remoteDeviceId: meta.deviceId,
+                  remoteName: meta.deviceName,
+                  remoteOs: meta.os,
+                  width: meta.width,
+                  height: meta.height,
+                  monitors: meta.monitors,
+                  macAddress: meta.macAddress,
+                  issuedTrustToken: meta.issuedTrustToken,
+                  sendControl: sendRelayControl,
+                  close: () => {
+                    h264Decoder.close();
+                    cleanup();
+                    if (ws.readyState === WebSocket.OPEN) {
+                      ws.send(
+                        JSON.stringify({
+                          type: 'relay-close',
+                          targetId,
+                          fromId: this.deviceInfo.deviceId,
+                        }),
+                      );
+                    }
+                  },
+                });
+              }
+            },
+            h264Decoder,
+          );
           return;
         }
         if (msg.type === 'relay-close' && msg.fromId === targetId && usingRelay) {
@@ -652,37 +782,44 @@ export class WanSignalingClient {
             trustToken: options.trustToken,
             rememberDevice: options.rememberDevice ?? true,
             isLocalBridge: false,
+            supportsH264: typeof VideoDecoder !== 'undefined',
           }),
         );
       };
 
       dc.onmessage = (ev) => {
-        handleIncomingPayload(ev.data, callbacks, (meta) => {
-          if (!settled) {
-            settled = true;
-            resolve({
-              mode: 'wan',
-              remoteDeviceId: meta.deviceId,
-              remoteName: meta.deviceName,
-              remoteOs: meta.os,
-              width: meta.width,
-              height: meta.height,
-              monitors: meta.monitors,
-              macAddress: meta.macAddress,
-              issuedTrustToken: meta.issuedTrustToken,
-              sendControl: (payload) => {
-                if (dc.readyState === 'open') {
-                  dc.send(JSON.stringify(payload));
-                }
-              },
-              close: () => {
-                cleanup();
-                dc.close();
-                pc.close();
-              },
-            });
-          }
-        });
+        handleIncomingPayload(
+          ev.data,
+          callbacks,
+          (meta) => {
+            if (!settled) {
+              settled = true;
+              resolve({
+                mode: 'wan',
+                remoteDeviceId: meta.deviceId,
+                remoteName: meta.deviceName,
+                remoteOs: meta.os,
+                width: meta.width,
+                height: meta.height,
+                monitors: meta.monitors,
+                macAddress: meta.macAddress,
+                issuedTrustToken: meta.issuedTrustToken,
+                sendControl: (payload) => {
+                  if (dc.readyState === 'open') {
+                    dc.send(JSON.stringify(payload));
+                  }
+                },
+                close: () => {
+                  h264Decoder.close();
+                  cleanup();
+                  dc.close();
+                  pc.close();
+                },
+              });
+            }
+          },
+          h264Decoder,
+        );
       };
 
       dc.onclose = () => {
