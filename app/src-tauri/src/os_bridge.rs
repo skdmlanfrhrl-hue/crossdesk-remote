@@ -101,6 +101,69 @@ pub fn get_monitor_handle(monitor_index: usize) -> Result<Monitor, String> {
         .ok_or_else(|| "No monitors available".to_string())
 }
 
+/// Encodes an RGBA frame buffer to JPEG, using a single-pass downscaler for fast modes.
+pub fn encode_rgba_frame_to_jpeg(
+    raw: &[u8],
+    orig_w: u32,
+    orig_h: u32,
+    max_width: u32,
+    quality: u8,
+    fast_resize: bool,
+) -> Result<Vec<u8>, String> {
+    if orig_w == 0 || orig_h == 0 || raw.len() < (orig_w * orig_h * 4) as usize {
+        return Err("Invalid frame buffer".to_string());
+    }
+
+    let (rgb_bytes, out_w, out_h) = if orig_w > max_width {
+        let target_h = ((orig_h as f64) * (max_width as f64 / orig_w as f64)).round() as u32;
+        let target_h = target_h.max(1);
+        if fast_resize && max_width <= 1600 {
+            // Single-pass nearest-neighbor RGBA -> RGB downscale (minimal CPU & 1 allocation)
+            let mut rgb = Vec::with_capacity((max_width * target_h * 3) as usize);
+            for ty in 0..target_h {
+                let sy = ((ty as u64 * orig_h as u64) / target_h as u64) as usize;
+                let row_off = sy * orig_w as usize * 4;
+                for tx in 0..max_width {
+                    let sx = ((tx as u64 * orig_w as u64) / max_width as u64) as usize;
+                    let idx = row_off + sx * 4;
+                    rgb.extend_from_slice(&raw[idx..idx + 3]);
+                }
+            }
+            (rgb, max_width, target_h)
+        } else {
+            let rgba_img = image::RgbaImage::from_raw(orig_w, orig_h, raw.to_vec())
+                .ok_or_else(|| "Failed to wrap RGBA frame".to_string())?;
+            let filter = if fast_resize {
+                FilterType::Triangle
+            } else {
+                FilterType::CatmullRom
+            };
+            let resized_rgba = image::imageops::resize(&rgba_img, max_width, target_h, filter);
+            let w = resized_rgba.width();
+            let h = resized_rgba.height();
+            let mut rgb = Vec::with_capacity((w * h * 3) as usize);
+            for px in resized_rgba.as_raw().chunks_exact(4) {
+                rgb.extend_from_slice(&px[..3]);
+            }
+            (rgb, w, h)
+        }
+    } else {
+        let mut rgb = Vec::with_capacity((orig_w * orig_h * 3) as usize);
+        for px in raw.chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        (rgb, orig_w, orig_h)
+    };
+
+    let mut buf = Vec::with_capacity(96 * 1024);
+    let mut encoder = JpegEncoder::new_with_quality(&mut buf, quality);
+    encoder
+        .encode(&rgb_bytes, out_w, out_h, image::ExtendedColorType::Rgb8)
+        .map_err(|e| format!("JPEG encode failed: {e}"))?;
+
+    Ok(buf)
+}
+
 /// Captures from a cached `Monitor` handle, resizes before RGB conversion to minimize copies, and encodes as JPEG.
 pub fn capture_from_monitor(
     target: &Monitor,
@@ -114,40 +177,7 @@ pub fn capture_from_monitor(
 
     let orig_w = rgba.width();
     let orig_h = rgba.height();
-
-    let (rgb_bytes, out_w, out_h) = if orig_w > max_width {
-        let target_h = ((orig_h as f64) * (max_width as f64 / orig_w as f64)).round() as u32;
-        let filter = if fast_resize {
-            if max_width <= 1600 {
-                FilterType::Nearest
-            } else {
-                FilterType::Triangle
-            }
-        } else {
-            FilterType::CatmullRom
-        };
-        let resized_rgba = image::imageops::resize(&rgba, max_width, target_h.max(1), filter);
-        let w = resized_rgba.width();
-        let h = resized_rgba.height();
-        let mut rgb = Vec::with_capacity((w * h * 3) as usize);
-        for px in resized_rgba.as_raw().chunks_exact(4) {
-            rgb.extend_from_slice(&px[..3]);
-        }
-        (rgb, w, h)
-    } else {
-        let mut rgb = Vec::with_capacity((orig_w * orig_h * 3) as usize);
-        for px in rgba.as_raw().chunks_exact(4) {
-            rgb.extend_from_slice(&px[..3]);
-        }
-        (rgb, orig_w, orig_h)
-    };
-
-    let mut buf = Vec::with_capacity(96 * 1024);
-    let mut encoder = JpegEncoder::new_with_quality(&mut buf, quality);
-    encoder
-        .encode(&rgb_bytes, out_w, out_h, image::ExtendedColorType::Rgb8)
-        .map_err(|e| format!("JPEG encode failed: {e}"))?;
-
+    let buf = encode_rgba_frame_to_jpeg(rgba.as_raw(), orig_w, orig_h, max_width, quality, fast_resize)?;
     Ok((buf, orig_w, orig_h))
 }
 
