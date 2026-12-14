@@ -1,0 +1,26 @@
+name: Publish Android APK
+
+on:
+  push:
+    branches: [android-release-assets]
+    paths:
+      - 'release/android/**'
+      - '.github/workflows/android-release.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify APK checksum and publish
+        working-directory: release/android
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          sha256sum --check SHA256SUMS
+          gh release create android-v0.2.0 CrossDesk-Android-0.2.0.apk \
+            --verify-tag --latest=false --title "CrossDesk Android 0.2.0" --notes-file NOTES.md
