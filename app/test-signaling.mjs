@@ -5,7 +5,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { WanSignalingClient } from './src/network.ts';
-import { AUTO_CONNECT_KEY, loadSignalingSettings, normalizeSignalingUrl, saveSignalingAddresses } from './src/signalingSettings.ts';
+import { AUTO_CONNECT_KEY, loadSignalingSettings, normalizeSignalingUrl, saveLanOnly, saveSignalingAddresses } from './src/signalingSettings.ts';
 
 const publicAddress = 'wss://home.example.com/';
 const lanAddress = 'wss://192.0.2.10/';
@@ -18,15 +18,18 @@ test('reads saved addresses and auto-connect preference when the app starts agai
     removeItem: key => values.delete(key),
   };
 
-  assert.deepEqual(loadSignalingSettings(storage), { url: '', lanUrl: '', autoConnect: false });
+  assert.deepEqual(loadSignalingSettings(storage), { url: '', lanOnly: true, lanUrl: '', autoConnect: false });
   storage.setItem('crossdesk_signaling_url_v1', 'wss://crossdesk-signaling.onrender.com');
   assert.equal(loadSignalingSettings(storage).url, '');
 
   saveSignalingAddresses(storage, publicAddress, lanAddress);
   storage.setItem(AUTO_CONNECT_KEY, publicAddress);
-  assert.deepEqual(loadSignalingSettings(storage), { url: publicAddress, lanUrl: lanAddress, autoConnect: true });
+  assert.deepEqual(loadSignalingSettings(storage), { url: publicAddress, lanOnly: false, lanUrl: lanAddress, autoConnect: true });
+  saveLanOnly(storage, true);
+  assert.deepEqual(loadSignalingSettings(storage), { url: publicAddress, lanOnly: true, lanUrl: lanAddress, autoConnect: true });
+  saveLanOnly(storage, false);
   saveSignalingAddresses(storage, 'wss://other.example.com/', '');
-  assert.deepEqual(loadSignalingSettings(storage), { url: 'wss://other.example.com/', lanUrl: '', autoConnect: false });
+  assert.deepEqual(loadSignalingSettings(storage), { url: 'wss://other.example.com/', lanOnly: false, lanUrl: '', autoConnect: false });
 });
 
 test('signaling addresses exclude credentials and insecure remote WebSockets', () => {

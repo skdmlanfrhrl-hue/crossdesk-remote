@@ -17,7 +17,7 @@ import type {
   SavedPc,
   TrustedClientView,
 } from './types';
-import { AUTO_CONNECT_KEY, loadSignalingSettings, normalizeSignalingUrl, saveSignalingAddresses } from './signalingSettings';
+import { AUTO_CONNECT_KEY, loadSignalingSettings, normalizeSignalingUrl, saveLanOnly, saveSignalingAddresses } from './signalingSettings';
 import './App.css';
 
 const LEGACY_SAVED_PCS_KEY = 'crossdesk_saved_pcs_v1';
@@ -56,6 +56,8 @@ export function App() {
     localStorage,
     import.meta.env.DEV ? import.meta.env.VITE_SIGNALING_URL : '',
   ));
+  const [lanOnly, setLanOnly] = useState(signalingSettings.lanOnly);
+  const lanOnlyRef = useRef(lanOnly);
   const [signalingUrl, setSignalingUrl] = useState(signalingSettings.url);
   const [lanSignalingUrl, setLanSignalingUrl] = useState(signalingSettings.lanUrl);
   const [serverToken, setServerToken] = useState('');
@@ -350,7 +352,7 @@ export function App() {
   };
 
   const connectWanSignaling = async (info: DeviceInfo | null) => {
-    if (!info) return;
+    if (!info || lanOnlyRef.current) return;
     const url = normalizeSignalingUrl(signalingUrl);
     const lanUrl = lanSignalingUrl.trim() ? normalizeSignalingUrl(lanSignalingUrl) : '';
     if (!url || lanUrl === null) {
@@ -405,6 +407,22 @@ export function App() {
         setWanStatuses((prev) => ({ ...prev, [deviceId]: online }));
       },
     );
+  };
+
+  const changeLanOnly = (enabled: boolean) => {
+    lanOnlyRef.current = enabled;
+    setLanOnly(enabled);
+    saveLanOnly(localStorage, enabled);
+    if (enabled) {
+      signalingAttempt.current++;
+      wanClientRef.current?.disconnect();
+      setWanConnected(false);
+      setWanStatuses({});
+      setServerError('');
+      setIncomingRequest(null);
+    } else if (rememberHome && signalingUrl) {
+      void connectWanSignaling(device);
+    }
   };
 
   const drawFrame = (bmp: ImageBitmap) => {
@@ -624,9 +642,10 @@ export function App() {
     if (wanConnected) {
       await handleWanConnect(pc.deviceId, pc.trustToken, silentRetry);
     } else if (!silentRetry) {
-      setErrorText(
-        `${pc.nickname || pc.deviceName}이(가) 같은 Wi-Fi에서 발견되지 않았습니다. 외부망 시그널링 연결을 확인해 주세요.`,
-      );
+      const name = pc.nickname || pc.deviceName;
+      setErrorText(lanOnly
+        ? `${name}을(를) 찾지 못했습니다. 같은 네트워크에서 CrossDesk가 실행 중인지 확인해 주세요.`
+        : `${name}이(가) 같은 Wi-Fi에서 발견되지 않았습니다. 외부망 시그널링 연결을 확인해 주세요.`);
     } else {
       throw new Error('WAN signaling offline');
     }
@@ -1240,70 +1259,78 @@ export function App() {
 
         <section className="card full-width">
           <h2>외부망 연결 (WAN / WebRTC P2P + Relay)</h2>
-          <label>
-            <input type="checkbox" checked={rememberHome} onChange={(e) => {
-              rememberHomeRef.current = e.target.checked;
-              setRememberHome(e.target.checked);
-              if (!e.target.checked) localStorage.removeItem(AUTO_CONNECT_KEY);
-            }} />
-            운영체제에 서버 토큰 저장 및 자동 연결
-          </label>
-          {serverError && <p role="alert">{serverError}</p>}
-          <div className="wan-row">
-            <input
-              type="text"
-              value={signalingUrl}
-              onChange={(e) => setSignalingUrl(e.target.value)}
-              aria-label="시그널링 서버 주소"
-              placeholder="시그널링 서버 주소 (wss://)"
-            />
-            <input
-              type="text"
-              value={lanSignalingUrl}
-              onChange={(e) => setLanSignalingUrl(e.target.value)}
-              aria-label="내부망 서버 주소"
-              placeholder="내부망 우선 주소 (선택)"
-            />
-            <input
-              type="password"
-              autoComplete="off"
-              value={serverToken}
-              onChange={(e) => setServerToken(e.target.value)}
-              placeholder="서버 접속 토큰 (64자리)"
-            />
-            <button onClick={() => void connectWanSignaling(device)}>
-              {wanConnected ? '시그널링 재연결 (온라인)' : '시그널링 서버 연결'}
-            </button>
-          </div>
-          <div className="wan-row">
-            <input
-              type="text"
-              placeholder="상대방 기기 ID (예: 123-456-789)"
-              value={targetIdInput}
-              onChange={(e) => setTargetIdInput(e.target.value)}
-            />
-            <input
-              type="password"
-              placeholder="상대방 PIN"
-              value={wanPinInput}
-              onChange={(e) => setWanPinInput(e.target.value)}
-            />
-            <button
-              className="btn-primary"
-              disabled={!wanConnected}
-              onClick={() => void handleWanConnect()}
-            >
-              외부망 접속
-            </button>
-          </div>
           <label className="toggle-label">
-            <input
-              type="checkbox"
-              checked={rememberDevice}
-              onChange={(e) => setRememberDevice(e.target.checked)}
-            />
-            다음부터 클릭만으로 자동 연결 (기기 등록)
+            <input type="checkbox" checked={lanOnly} onChange={(event) => changeLanOnly(event.target.checked)} />
+            내부망만 사용
           </label>
+          {lanOnly ? <p>같은 네트워크의 기기에 서버 주소나 토큰 없이 연결합니다.</p> : (
+            <>
+              <label>
+                <input type="checkbox" checked={rememberHome} onChange={(e) => {
+                  rememberHomeRef.current = e.target.checked;
+                  setRememberHome(e.target.checked);
+                  if (!e.target.checked) localStorage.removeItem(AUTO_CONNECT_KEY);
+                }} />
+                운영체제에 서버 토큰 저장 및 자동 연결
+              </label>
+              {serverError && <p role="alert">{serverError}</p>}
+              <div className="wan-row">
+                <input
+                  type="text"
+                  value={signalingUrl}
+                  onChange={(e) => setSignalingUrl(e.target.value)}
+                  aria-label="시그널링 서버 주소"
+                  placeholder="시그널링 서버 주소 (wss://)"
+                />
+                <input
+                  type="text"
+                  value={lanSignalingUrl}
+                  onChange={(e) => setLanSignalingUrl(e.target.value)}
+                  aria-label="내부망 서버 주소"
+                  placeholder="내부망 우선 주소 (선택)"
+                />
+                <input
+                  type="password"
+                  autoComplete="off"
+                  value={serverToken}
+                  onChange={(e) => setServerToken(e.target.value)}
+                  placeholder="서버 접속 토큰 (64자리)"
+                />
+                <button onClick={() => void connectWanSignaling(device)}>
+                  {wanConnected ? '시그널링 재연결 (온라인)' : '시그널링 서버 연결'}
+                </button>
+              </div>
+              <div className="wan-row">
+                <input
+                  type="text"
+                  placeholder="상대방 기기 ID (예: 123-456-789)"
+                  value={targetIdInput}
+                  onChange={(e) => setTargetIdInput(e.target.value)}
+                />
+                <input
+                  type="password"
+                  placeholder="상대방 PIN"
+                  value={wanPinInput}
+                  onChange={(e) => setWanPinInput(e.target.value)}
+                />
+                <button
+                  className="btn-primary"
+                  disabled={!wanConnected}
+                  onClick={() => void handleWanConnect()}
+                >
+                  외부망 접속
+                </button>
+              </div>
+              <label className="toggle-label">
+                <input
+                  type="checkbox"
+                  checked={rememberDevice}
+                  onChange={(e) => setRememberDevice(e.target.checked)}
+                />
+                다음부터 클릭만으로 자동 연결 (기기 등록)
+              </label>
+            </>
+          )}
         </section>
       </div>
     </main>

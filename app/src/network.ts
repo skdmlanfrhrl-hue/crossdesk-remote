@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { LatestJpegFrames } from './jpegFrames';
 import { normalizeSignalingUrl } from './signalingSettings';
 import type { ActiveSession, DeviceInfo, MonitorInfo, RemoteFileEntry } from './types';
 
@@ -10,6 +11,7 @@ const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
 export interface ViewerCallbacks {
   onFrame: (bitmap: ImageBitmap) => void;
   onVideoFrame?: (frame: VideoFrame) => void;
+  onJpegFrame?: (frame: HTMLImageElement) => void;
   onStatus: (status: string) => void;
   onError: (err: string) => void;
   onDisconnected: () => void;
@@ -189,90 +191,123 @@ export interface ConnectOptions {
   signal?: AbortSignal;
 }
 
+export interface LanSocket {
+  binaryType: BinaryType;
+  readonly readyState: number;
+  onopen: ((event: Event) => void) | null;
+  onmessage: ((event: MessageEvent) => void) | null;
+  onerror: ((event: Event) => void) | null;
+  onclose: ((event: Event) => void) | null;
+  send(data: string): void;
+  close(): void;
+}
+
+export class LanAuthenticationError extends Error {}
+
 export function connectLanDirect(
   ip: string,
   port: number,
   localDevice: DeviceInfo,
-  options: ConnectOptions,
+  options: ConnectOptions & { expectedDeviceId?: string; socketFactory?: () => LanSocket },
   callbacks: ViewerCallbacks,
 ): Promise<ActiveSession> {
   return new Promise((resolve, reject) => {
-    const ws = new WebSocket(`ws://${ip}:${port}`);
+    if (options.signal?.aborted) {
+      reject(options.signal.reason);
+      return;
+    }
+    const ws = options.socketFactory ? options.socketFactory() : new WebSocket(`ws://${ip}:${port}`);
     ws.binaryType = 'arraybuffer';
-    let settled = false;
+    let authenticated = false;
+    let closed = false;
+    const jpegFrames = callbacks.onJpegFrame ? new LatestJpegFrames(callbacks.onJpegFrame) : null;
     const h264Decoder = new H264StreamDecoder(
       (frame) => callbacks.onVideoFrame?.(frame),
-      () => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'set-codec', codec: 'jpeg' }));
-        }
-      },
+      () => sendControl({ type: 'set-codec', codec: 'jpeg' }),
     );
 
+    function sendControl(payload: Record<string, unknown>) {
+      if (ws.readyState === WebSocket.OPEN) ws.send(JSON.stringify(payload));
+    }
+
+    function close() {
+      if (closed) return;
+      closed = true;
+      options.signal?.removeEventListener('abort', abort);
+      ws.onopen = ws.onmessage = ws.onerror = ws.onclose = null;
+      h264Decoder.close();
+      jpegFrames?.close();
+      ws.close();
+    }
+
+    function fail(error: Error) {
+      if (closed) return;
+      close();
+      if (authenticated) callbacks.onDisconnected();
+      else reject(error);
+    }
+
+    function abort() {
+      fail(new Error('연결 요청을 취소했습니다.'));
+    }
+
+    options.signal?.addEventListener('abort', abort, { once: true });
     ws.onopen = () => {
       callbacks.onStatus('LAN 직접 인증 중...');
-      ws.send(
-        JSON.stringify({
-          type: 'auth',
-          pin: options.pin ?? '',
-          clientName: localDevice.deviceName,
-          clientDeviceId: localDevice.deviceId,
-          trustToken: options.trustToken,
-          rememberDevice: options.rememberDevice ?? true,
-          isLocalBridge: false,
-          supportsH264: typeof VideoDecoder !== 'undefined',
-        }),
-      );
+      sendControl({
+        type: 'auth',
+        pin: options.pin ?? '',
+        clientName: localDevice.deviceName,
+        clientDeviceId: localDevice.deviceId,
+        trustToken: options.trustToken,
+        rememberDevice: options.rememberDevice ?? true,
+        isLocalBridge: false,
+        supportsH264: !jpegFrames && typeof VideoDecoder !== 'undefined',
+      });
     };
 
     ws.onmessage = (ev) => {
+      if (closed) return;
+      if (jpegFrames && (ev.data instanceof ArrayBuffer || ev.data instanceof Blob)) {
+        if (authenticated) jpegFrames.push(ev.data);
+        return;
+      }
       handleIncomingPayload(
         ev.data,
-        callbacks,
+        {
+          ...callbacks,
+          onError: error => {
+            if (options.socketFactory) fail(new LanAuthenticationError(error));
+            else callbacks.onError(error);
+          },
+        },
         (meta) => {
-          if (!settled) {
-            settled = true;
-            resolve({
-              mode: 'lan',
-              remoteDeviceId: meta.deviceId,
-              remoteName: meta.deviceName,
-              remoteOs: meta.os,
-              width: meta.width,
-              height: meta.height,
-              monitors: meta.monitors,
-              macAddress: meta.macAddress,
-              issuedTrustToken: meta.issuedTrustToken,
-              sendControl: (payload) => {
-                if (ws.readyState === WebSocket.OPEN) {
-                  ws.send(JSON.stringify(payload));
-                }
-              },
-              close: () => {
-                h264Decoder.close();
-                ws.close();
-              },
-            });
+          if (authenticated) return;
+          if (options.expectedDeviceId && meta.deviceId !== options.expectedDeviceId) {
+            fail(new Error('내부망에서 선택한 PC 정보가 일치하지 않습니다.'));
+            return;
           }
+          authenticated = true;
+          resolve({
+            mode: 'lan',
+            remoteDeviceId: meta.deviceId,
+            remoteName: meta.deviceName,
+            remoteOs: meta.os,
+            width: meta.width,
+            height: meta.height,
+            monitors: meta.monitors,
+            macAddress: meta.macAddress,
+            issuedTrustToken: meta.issuedTrustToken,
+            sendControl,
+            close,
+          });
         },
         h264Decoder,
       );
     };
 
-    ws.onerror = () => {
-      if (!settled) {
-        settled = true;
-        reject(new Error(`LAN 연결 실패 (${ip}:${port})`));
-      }
-    };
-
-    ws.onclose = () => {
-      if (!settled) {
-        settled = true;
-        reject(new Error('연결이 종료되었습니다.'));
-      } else {
-        callbacks.onDisconnected();
-      }
-    };
+    ws.onerror = () => fail(new Error('내부망 PC에 연결할 수 없습니다.'));
+    ws.onclose = () => fail(new Error('내부망 연결이 종료되었습니다.'));
   });
 }
 
@@ -641,6 +676,8 @@ export class WanSignalingClient {
       let p2pTimeout: number | null = null;
       let relayTimeout: number | null = null;
       const pendingCandidates: RTCIceCandidateInit[] = [];
+      const jpegFrames = callbacks.onJpegFrame ? new LatestJpegFrames(callbacks.onJpegFrame) : null;
+      const supportsH264 = !jpegFrames && typeof VideoDecoder !== 'undefined';
       const h264Decoder = new H264StreamDecoder(
         (frame) => callbacks.onVideoFrame?.(frame),
         () => {
@@ -659,6 +696,15 @@ export class WanSignalingClient {
           }
         },
       );
+
+      const handlePeerPayload = (data: unknown, onAuthOk: (meta: AuthMeta) => void) => {
+        if (closed) return;
+        if (jpegFrames && (data instanceof ArrayBuffer || data instanceof Blob)) {
+          jpegFrames.push(data);
+          return;
+        }
+        handleIncomingPayload(data, callbacks, onAuthOk, h264Decoder);
+      };
 
       const switchToRelay = () => {
         if (settled || closed || usingRelay) return;
@@ -701,7 +747,7 @@ export class WanSignalingClient {
               trustToken: options.trustToken,
               rememberDevice: options.rememberDevice ?? true,
               isLocalBridge: false,
-              supportsH264: typeof VideoDecoder !== 'undefined',
+              supportsH264,
             }),
           }),
         );
@@ -716,9 +762,8 @@ export class WanSignalingClient {
           }
           if (msg.type === 'relay-data' && msg.fromId === targetId && usingRelay) {
             const payload = msg.isBinary ? base64ToBuf(msg.data) : msg.data;
-            handleIncomingPayload(
+            handlePeerPayload(
               payload,
-              callbacks,
               (meta) => {
                 if (!settled) {
                   settled = true;
@@ -759,7 +804,6 @@ export class WanSignalingClient {
                   });
                 }
               },
-              h264Decoder,
             );
             return;
           }
@@ -837,6 +881,7 @@ export class WanSignalingClient {
         dc.close();
         pc.close();
         h264Decoder.close();
+        jpegFrames?.close();
         if (usingRelay && ws.readyState === WebSocket.OPEN) {
           ws.send(JSON.stringify({
             type: 'relay-close', targetId, fromId: this.deviceInfo.deviceId,
@@ -894,15 +939,14 @@ export class WanSignalingClient {
             trustToken: options.trustToken,
             rememberDevice: options.rememberDevice ?? true,
             isLocalBridge: false,
-            supportsH264: typeof VideoDecoder !== 'undefined',
+            supportsH264,
           }),
         );
       };
 
       dc.onmessage = (ev) => {
-        handleIncomingPayload(
+        handlePeerPayload(
           ev.data,
-          callbacks,
           (meta) => {
             if (!settled) {
               settled = true;
@@ -928,7 +972,6 @@ export class WanSignalingClient {
               });
             }
           },
-          h264Decoder,
         );
       };
 

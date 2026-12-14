@@ -21,6 +21,7 @@ import java.util.Collections;
 public final class MainActivity extends Activity {
     private static final String ASSET_HOST = "appassets.androidplatform.net";
     private WebView webView;
+    private LanBridge lanBridge;
     private FrameLayout content;
     private boolean immersive;
 
@@ -69,6 +70,8 @@ public final class MainActivity extends Activity {
         });
         webView.addJavascriptInterface(new DisplayControls(), "CrossDeskDisplay");
         webView.addJavascriptInterface(new CredentialStore(this), "CrossDeskVault");
+        lanBridge = new LanBridge(this, webView);
+        webView.addJavascriptInterface(lanBridge, "CrossDeskLan");
         webView.loadUrl("https://" + ASSET_HOST + "/index.html");
     }
 
@@ -115,6 +118,7 @@ public final class MainActivity extends Activity {
     }
 
     @Override protected void onDestroy() {
+        lanBridge.destroy();
         webView.destroy();
         super.onDestroy();
     }

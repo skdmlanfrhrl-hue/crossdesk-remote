@@ -28,11 +28,11 @@ if (savedQuality === 'low' || savedQuality === 'high') quality.value = savedQual
 function applyQuality() {
   if (!session) return;
   const relay = session.transport === 'relay';
-  const preset = quality.value === 'high'
-    ? (relay ? { maxWidth: 1920, quality: 78, fps: 24 } : { maxWidth: 2560, quality: 85, fps: 30 })
-    : quality.value === 'low' || relay
-      ? { maxWidth: 1280, quality: 60, fps: 12 }
-      : { maxWidth: 1920, quality: 75, fps: 24 };
+  const preset = quality.value === 'low'
+    ? { maxWidth: 1280, quality: 62, fps: 12 }
+    : quality.value === 'high'
+      ? (relay ? { maxWidth: 2240, quality: 86, fps: 18 } : { maxWidth: 2560, quality: 92, fps: 28 })
+      : (relay ? { maxWidth: 1600, quality: 76, fps: 14 } : { maxWidth: 2240, quality: 86, fps: 24 });
   session.sendControl({ type: 'set-quality', ...preset });
 }
 quality.onchange = () => {
@@ -58,14 +58,17 @@ function clamp(value: number, min: number, max: number) {
   return Math.max(min, Math.min(max, value));
 }
 
-function draw(frame: VideoFrame | ImageBitmap, width: number, height: number) {
+function draw(frame: VideoFrame | ImageBitmap | HTMLImageElement, width: number, height: number) {
   if (screen.width !== width || screen.height !== height) {
     screen.width = width;
     screen.height = height;
     updatePan();
   }
-  context?.drawImage(frame, 0, 0, width, height);
-  frame.close();
+  try {
+    context?.drawImage(frame, 0, 0, width, height);
+  } finally {
+    if ('close' in frame) frame.close();
+  }
 }
 
 function imageRect() {
@@ -381,6 +384,12 @@ const connections = setupConnections({
   },
   frame: frame => draw(frame, frame.width, frame.height),
   video: frame => draw(frame, frame.displayWidth, frame.displayHeight),
+  jpeg: frame => draw(frame, frame.naturalWidth, frame.naturalHeight),
+  videoStatus: message => {
+    const notice = get('video-status');
+    notice.textContent = message;
+    notice.hidden = !message;
+  },
   clipboard: value => {
     if (Date.now() < copyDeadline) {
       copyDeadline = 0;
@@ -390,3 +399,4 @@ const connections = setupConnections({
   },
 });
 get('disconnect').onclick = connections.disconnect;
+for (const id of ['recover-screen', 'fullscreen-recover']) get(id).onclick = connections.recoverScreen;

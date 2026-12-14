@@ -9,18 +9,28 @@
 <body>
   <main>
     <h1>CrossDesk</h1>
-    <p id="status" role="status">연결할 서버와 PC 정보를 입력하세요.</p>
+    <p id="status" role="status">주변 PC를 선택하거나 기기 ID를 입력하세요.</p>
     <section id="saved-devices" hidden aria-labelledby="saved-title">
       <h2 id="saved-title">내 PC</h2>
       <div id="saved-list"></div>
       <button id="refresh-devices" type="button">온라인 상태 확인</button>
     </section>
+    <section id="nearby-devices" aria-labelledby="nearby-title">
+      <h2 id="nearby-title">주변 PC</h2>
+      <p id="nearby-status" role="status"></p>
+      <div id="nearby-list"></div>
+      <button id="scan-nearby" type="button">다시 검색</button>
+    </section>
     <form id="connection">
-      <label>시그널링 서버 주소<input id="address" type="url" required placeholder="wss://example.com" autocapitalize="none"></label>
-      <label>서버 접속 토큰<input id="token" type="password" pattern="[0-9a-f]{64}" autocomplete="off"></label>
+      <label class="check"><input id="lan-only" type="checkbox"> 내부망만 사용</label>
+      <fieldset id="server-settings">
+        <legend>외부망 연결</legend>
+        <label>시그널링 서버 주소<input id="address" type="url" placeholder="wss://example.com" autocapitalize="none"></label>
+        <label>서버 접속 토큰<input id="token" type="password" pattern="[0-9a-f]{64}" autocomplete="off"></label>
+        <label class="check"><input id="remember-server" type="checkbox"> 이 서버 토큰을 기기에 저장</label>
+      </fieldset>
       <label>상대방 기기 ID<input id="device" required autocomplete="off"></label>
       <label>상대방 PIN<input id="pin" type="password" inputmode="numeric" autocomplete="off"></label>
-      <label class="check"><input id="remember-server" type="checkbox"> 이 서버 토큰을 기기에 저장</label>
       <label class="check"><input id="remember-device" type="checkbox"> PC에서 승인하면 이 휴대폰 기억</label>
       <div class="buttons">
         <button id="connect">PC 연결</button>
@@ -32,12 +42,14 @@
       <div id="screen-stage">
         <canvas id="screen" aria-label="PC 화면"></canvas>
         <div id="trackpad-cursor" aria-hidden="true" hidden></div>
+        <p id="video-status" role="status" hidden></p>
       </div>
       <div class="buttons" id="viewer-actions">
         <button id="fullscreen">전체 화면</button>
         <button id="input-mode" aria-pressed="false">트랙패드</button>
         <button id="drag-lock" aria-pressed="false" hidden>드래그 고정</button>
         <button id="keyboard-toggle" aria-expanded="false">키보드</button>
+        <button id="recover-screen">화면 복구</button>
         <select id="quality" aria-label="화면 화질">
           <option value="auto">화질 자동</option>
           <option value="low">데이터 절약</option>
@@ -53,6 +65,7 @@
         <button id="fullscreen-mode" aria-pressed="false">트랙패드</button>
         <button id="fullscreen-drag" aria-pressed="false" hidden>드래그 고정</button>
         <button id="fullscreen-keyboard" aria-expanded="false">키보드</button>
+        <button id="fullscreen-recover">화면 복구</button>
         <button id="exit-fullscreen">전체 화면 닫기</button>
       </div>
       <section id="keyboard" hidden aria-label="원격 키보드">

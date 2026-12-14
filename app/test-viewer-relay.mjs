@@ -35,6 +35,7 @@ async function nextMessage(socket) {
 test('Android viewer receives PC status and keeps the relay alive after closing the P2P channel', { timeout: 10000 }, async t => {
   globalThis.window = globalThis;
   globalThis.RTCPeerConnection = TestPeerConnection;
+  globalThis.VideoDecoder = class {};
   const token = randomBytes(32).toString('hex');
   const proof = (nonce, id) => createHmac('sha256', token).update('crossdesk-v1:' + nonce + ':' + id).digest('hex');
   const server = spawn(process.execPath, ['dist/server.js'], {
@@ -82,11 +83,13 @@ test('Android viewer receives PC status and keeps the relay alive after closing 
     onDisconnected: () => assert.fail('relay disconnected unexpectedly'),
     onStatus: () => {},
     onFrame: () => {},
+    onJpegFrame: () => {},
     onPeerPhase: phase => phases.push(phase),
   });
   assert.deepEqual(phases, ['approval','connecting','relay']);
   assert.equal(connection.transport,'relay');
   assert.equal(connection.issuedTrustToken,'test-trust');
+  assert.equal(messages[0].supportsH264, false);
   assert.equal(messages[0].pin,'1234');
   assert.equal(messages[0].rememberDevice,true);
   const control = new Promise(resolve => host.addEventListener('message', event => {
