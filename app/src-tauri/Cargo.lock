@@ -95,6 +95,8 @@ dependencies = [
  "mdns-sd",
  "openh264",
  "rand 0.10.4",
+ "ring",
+ "security-framework",
  "serde",
  "serde_json",
  "tauri",
@@ -106,6 +108,7 @@ dependencies = [
  "tauri-plugin-updater",
  "tokio",
  "tokio-tungstenite",
+ "windows-sys 0.61.2",
  "xcap",
 ]
 

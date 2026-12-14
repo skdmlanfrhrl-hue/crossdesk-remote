@@ -4,6 +4,11 @@ services:
     runtime: node
     rootDir: signaling-server
     plan: free
+    envVars:
+      - key: BIND_HOST
+        value: "0.0.0.0"
+      - key: SIGNALING_TOKEN
+        sync: false
     buildCommand: npm ci && npm run build
     startCommand: node dist/server.js
     healthCheckPath: /health

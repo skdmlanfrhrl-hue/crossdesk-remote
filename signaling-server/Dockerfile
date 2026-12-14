@@ -8,6 +8,7 @@ COPY src ./src
 RUN npm run build
 
 ENV NODE_ENV=production
+ENV BIND_HOST=0.0.0.0
 EXPOSE 8787
 
 CMD ["node", "dist/server.js"]

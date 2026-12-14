@@ -1,25 +1,27 @@
-$ErrorActionPreference = "Stop"
+#Requires -Version 5.1
+$ErrorActionPreference = 'Stop'
 
-Write-Host "=== CrossDesk Windows Build ===" -ForegroundColor Cyan
-
-if (-not (Get-Command node -ErrorAction SilentlyContinue)) {
-    Write-Error "Node.js가 설치되어 있지 않습니다. https://nodejs.org 에서 LTS 버전을 설치해 주세요."
+$node = (Get-Command node.exe -ErrorAction Stop).Source
+$npm = (Get-Command npm.cmd -ErrorAction Stop).Source
+Get-Command cargo.exe -ErrorAction Stop | Out-Null
+if ([int](& $node -p 'process.versions.node.split(".")[0]') -lt 22) {
+    throw 'Node.js 22+ required.'
 }
 
-if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
-    Write-Error "Rust(cargo)가 설치되어 있지 않습니다. https://rustup.rs 에서 설치해 주세요."
+$appDir = Join-Path (Split-Path -Parent $PSScriptRoot) 'app'
+Push-Location $appDir
+try {
+    & $npm ci
+    if ($LASTEXITCODE -ne 0) { throw "npm ci failed ($LASTEXITCODE)" }
+
+    if ($env:TAURI_SIGNING_PRIVATE_KEY) {
+        & $npm run tauri build -- -- --locked
+    } else {
+        Write-Host 'Building Windows installers without signed updater artifacts.'
+        & $npm run tauri build -- --config 'src-tauri/tauri.local-build.conf.json' -- --locked
+    }
+    if ($LASTEXITCODE -ne 0) { throw "Tauri build failed ($LASTEXITCODE)" }
+    Write-Host "Build complete. Find installers in $appDir\src-tauri\target\release\bundle"
+} finally {
+    Pop-Location
 }
-
-$scriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-$appDir = Join-Path (Split-Path -Parent $scriptDir) "app"
-
-Set-Location $appDir
-Write-Host "1. 프론트엔드 패키지 설치 중..." -ForegroundColor Yellow
-npm install
-
-Write-Host "2. Windows 설치 파일(.exe / .msi) 빌드 중..." -ForegroundColor Yellow
-npm run tauri build
-
-Write-Host "빌드 완료! 생성된 파일 위치:" -ForegroundColor Green
-Write-Host "  $appDir\src-tauri\target\release\bundle\nsis\"
-Write-Host "  $appDir\src-tauri\target\release\bundle\msi\"

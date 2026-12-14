@@ -39,6 +39,7 @@ tauri-plugin-process = "2.4.0"
 tauri-plugin-single-instance = "2.5.5"
 keepawake = "0.6.1"
 openh264 = "0.9.10"
+ring = "0.17.14"
 
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
@@ -48,3 +49,9 @@ lto = true
 opt-level = 3
 panic = "abort"
 strip = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security_Credentials"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+security-framework = "3.7"

@@ -17,17 +17,10 @@ import type {
   SavedPc,
   TrustedClientView,
 } from './types';
+import { AUTO_CONNECT_KEY, loadSignalingSettings, normalizeSignalingUrl, saveSignalingAddresses } from './signalingSettings';
 import './App.css';
 
 const LEGACY_SAVED_PCS_KEY = 'crossdesk_saved_pcs_v1';
-const SIGNALING_URL_KEY = 'crossdesk_signaling_url_v1';
-const DEFAULT_SIGNALING_URL = 'wss://crossdesk-signaling.onrender.com';
-
-function loadSignalingUrl(): string {
-  const saved = localStorage.getItem(SIGNALING_URL_KEY)?.trim();
-  if (saved && saved !== 'ws://localhost:8787') return saved;
-  return import.meta.env.VITE_SIGNALING_URL || DEFAULT_SIGNALING_URL;
-}
 
 function mouseButtonName(button: number): string {
   if (button === 2) return 'right';
@@ -59,7 +52,17 @@ export function App() {
   const [lanPinInput, setLanPinInput] = useState('');
   const [rememberDevice, setRememberDevice] = useState(true);
 
-  const [signalingUrl, setSignalingUrl] = useState<string>(() => loadSignalingUrl());
+  const [signalingSettings] = useState(() => loadSignalingSettings(
+    localStorage,
+    import.meta.env.DEV ? import.meta.env.VITE_SIGNALING_URL : '',
+  ));
+  const [signalingUrl, setSignalingUrl] = useState(signalingSettings.url);
+  const [lanSignalingUrl, setLanSignalingUrl] = useState(signalingSettings.lanUrl);
+  const [serverToken, setServerToken] = useState('');
+  const [rememberHome, setRememberHome] = useState(signalingSettings.autoConnect);
+  const rememberHomeRef = useRef(rememberHome);
+  const signalingAttempt = useRef(0);
+  const [serverError, setServerError] = useState('');
   const [wanConnected, setWanConnected] = useState(false);
   const [wanStatuses, setWanStatuses] = useState<Record<string, boolean>>({});
   const [targetIdInput, setTargetIdInput] = useState('');
@@ -160,6 +163,7 @@ export function App() {
     const handleFsChange = () => setIsFullscreen(Boolean(document.fullscreenElement));
     document.addEventListener('fullscreenchange', handleFsChange);
 
+    let disposed = false;
     let timer: number | undefined;
     (async () => {
       try {
@@ -187,28 +191,14 @@ export function App() {
         setAutostartEnabled(await isAutostartEnabled().catch(() => false));
         await refreshTrustedClients();
 
-        const client = new WanSignalingClient(info);
-        wanClientRef.current = client;
-        client.connect(
-          loadSignalingUrl(),
-          (connected) => {
-            setWanConnected(connected);
-            if (connected) {
-              client.requestStatus(savedPcsRef.current.map((p) => p.deviceId));
-            }
-          },
-          (fromId, fromName, accept, reject) => {
-            setIncomingRequest({ fromId, fromName, accept, reject });
-          },
-          (statuses) => setWanStatuses(statuses),
-          (deviceId, online) => {
-            setWanStatuses((prev) => ({ ...prev, [deviceId]: online }));
-          },
-        );
+        if (disposed) return;
+        wanClientRef.current = new WanSignalingClient(info);
+        if (signalingSettings.autoConnect) void connectWanSignaling(info);
         void checkAndApplyUpdate(false);
       } catch (e) {
         try {
           const fallback = await refreshDeviceInfo();
+          if (disposed) return;
           wanClientRef.current = new WanSignalingClient(fallback);
         } catch {
           // ignore
@@ -232,9 +222,11 @@ export function App() {
     }, 3000);
 
     return () => {
+      disposed = true;
       document.removeEventListener('fullscreenchange', handleFsChange);
       if (timer) clearInterval(timer);
       wanClientRef.current?.disconnect();
+      wanClientRef.current = null;
     };
   }, []);
 
@@ -341,7 +333,7 @@ export function App() {
         ? await invoke<DeviceInfo>('stop_host')
         : await invoke<DeviceInfo>('start_host');
       setDevice(updated);
-      wanClientRef.current = new WanSignalingClient(updated);
+      wanClientRef.current?.updateDevice(updated);
     } catch (e) {
       setErrorText(String(e));
     }
@@ -357,18 +349,52 @@ export function App() {
     setTrustedClients(updated);
   };
 
-  const connectWanSignaling = () => {
-    if (!device) return;
-    localStorage.setItem(SIGNALING_URL_KEY, signalingUrl.trim());
-    if (!wanClientRef.current) {
-      wanClientRef.current = new WanSignalingClient(device);
+  const connectWanSignaling = async (info: DeviceInfo | null) => {
+    if (!info) return;
+    const url = normalizeSignalingUrl(signalingUrl);
+    const lanUrl = lanSignalingUrl.trim() ? normalizeSignalingUrl(lanSignalingUrl) : '';
+    if (!url || lanUrl === null) {
+      setServerError('시그널링 서버 주소를 wss:// 형식으로 입력하세요.');
+      return;
     }
-    wanClientRef.current.connect(
-      signalingUrl.trim(),
+
+    const attempt = ++signalingAttempt.current;
+    let token: string | null = serverToken.trim();
+    const client = wanClientRef.current ?? new WanSignalingClient(info);
+    wanClientRef.current = client;
+    if (!token && rememberHome && await invoke<boolean>('has_signaling_token', { serverUrl: url }).catch(() => false)) {
+      token = null;
+    }
+    if (client !== wanClientRef.current || attempt !== signalingAttempt.current) return;
+    if (token !== null && !/^[a-f0-9]{64}$/.test(token)) {
+      setServerError('서버에서 발급한 64자리 접속 토큰을 입력하세요.');
+      return;
+    }
+    let persisted = false;
+    client.connect(
+      url,
+      lanUrl,
+      token,
+      setServerError,
       (connected) => {
         setWanConnected(connected);
+        if (!connected) setWanStatuses({});
         if (connected) {
-          wanClientRef.current?.requestStatus(savedPcsRef.current.map((p) => p.deviceId));
+          saveSignalingAddresses(localStorage, url, lanUrl);
+          if (!persisted && rememberHomeRef.current && token) {
+            persisted = true;
+            void invoke<boolean>('save_signaling_token', { serverUrl: url, token }).catch(() => false).then(ok => {
+              if (client !== wanClientRef.current || attempt !== signalingAttempt.current) return;
+              if (ok && rememberHomeRef.current) {
+                localStorage.setItem(AUTO_CONNECT_KEY, url);
+                setServerToken(current => current.trim() === token ? '' : current);
+              } else if (!ok && rememberHomeRef.current) {
+                setServerError('연결됐지만 운영체제에 토큰을 저장하지 못했습니다.');
+              }
+            });
+          }
+          if (token === null && rememberHomeRef.current) localStorage.setItem(AUTO_CONNECT_KEY, url);
+          client.requestStatus(savedPcsRef.current.map((p) => p.deviceId));
         }
       },
       (fromId, fromName, accept, reject) => {
@@ -1017,7 +1043,7 @@ export function App() {
             <h2>등록된 내 PC (원클릭 자동 연결)</h2>
             <div className="row-gap">
               <span className={`badge ${wanConnected ? 'badge-lan' : 'badge-offline'}`}>
-                {wanConnected ? '시그널링 연결됨' : '시그널링 연결 중...'}
+                {wanConnected ? '시그널링 연결됨' : '시그널링 오프라인'}
               </span>
               <button onClick={refreshAllStatuses}>새로고침</button>
             </div>
@@ -1214,14 +1240,38 @@ export function App() {
 
         <section className="card full-width">
           <h2>외부망 연결 (WAN / WebRTC P2P + Relay)</h2>
+          <label>
+            <input type="checkbox" checked={rememberHome} onChange={(e) => {
+              rememberHomeRef.current = e.target.checked;
+              setRememberHome(e.target.checked);
+              if (!e.target.checked) localStorage.removeItem(AUTO_CONNECT_KEY);
+            }} />
+            운영체제에 서버 토큰 저장 및 자동 연결
+          </label>
+          {serverError && <p role="alert">{serverError}</p>}
           <div className="wan-row">
             <input
               type="text"
               value={signalingUrl}
               onChange={(e) => setSignalingUrl(e.target.value)}
-              placeholder="시그널링 서버 (예: wss://crossdesk-signaling.onrender.com)"
+              aria-label="시그널링 서버 주소"
+              placeholder="시그널링 서버 주소 (wss://)"
             />
-            <button onClick={connectWanSignaling}>
+            <input
+              type="text"
+              value={lanSignalingUrl}
+              onChange={(e) => setLanSignalingUrl(e.target.value)}
+              aria-label="내부망 서버 주소"
+              placeholder="내부망 우선 주소 (선택)"
+            />
+            <input
+              type="password"
+              autoComplete="off"
+              value={serverToken}
+              onChange={(e) => setServerToken(e.target.value)}
+              placeholder="서버 접속 토큰 (64자리)"
+            />
+            <button onClick={() => void connectWanSignaling(device)}>
               {wanConnected ? '시그널링 재연결 (온라인)' : '시그널링 서버 연결'}
             </button>
           </div>

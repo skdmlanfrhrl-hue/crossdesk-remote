@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { normalizeSignalingUrl } from './signalingSettings';
 import type { ActiveSession, DeviceInfo, MonitorInfo, RemoteFileEntry } from './types';
 
 const DEFAULT_ICE_SERVERS: RTCIceServer[] = [
@@ -293,7 +294,13 @@ function base64ToBuf(base64: string): ArrayBuffer {
 }
 
 export class WanSignalingClient {
-  private ws: WebSocket | null = null;
+  private socket: WebSocket | null = null;
+  private registered = false;
+  private get ws() { return this.registered ? this.socket : null; }
+
+  updateDevice(info: DeviceInfo) {
+    this.deviceInfo = info;
+  }
   private hostPc: RTCPeerConnection | null = null;
   private hostPendingCandidates: RTCIceCandidateInit[] = [];
   private localBridgeWs: WebSocket | null = null;
@@ -310,6 +317,9 @@ export class WanSignalingClient {
 
   connect(
     signalingUrl: string,
+    lanUrl: string,
+    token: string | null,
+    onError: (text: string) => void,
     onStateChange: (connected: boolean) => void,
     onIncomingRequest: (fromId: string, fromName: string, accept: () => void, reject: () => void) => void,
     onStatusList?: (statuses: Record<string, boolean>) => void,
@@ -317,114 +327,157 @@ export class WanSignalingClient {
   ) {
     this.disconnect();
     this.manualDisconnect = false;
-    const ws = new WebSocket(signalingUrl);
-    this.ws = ws;
+    onStateChange(false);
+    if (token !== null && !/^[0-9a-f]{64}$/.test(token)) {
+      onError('서버에서 발급한 64자리 접속 토큰을 입력하세요.');
+      return;
+    }
+    const publicAddress = normalizeSignalingUrl(signalingUrl);
+    const localAddress = lanUrl ? normalizeSignalingUrl(lanUrl) : '';
+    if (!publicAddress || localAddress === null) {
+      onError('올바른 wss:// 서버 주소를 입력하세요.');
+      return;
+    }
+    const addresses = localAddress && localAddress !== publicAddress
+      ? [localAddress, publicAddress]
+      : [publicAddress];
+    let index = 0;
+    const attempt = () => {
+      let ws: WebSocket;
+      try {
+        ws = new WebSocket(addresses[index]);
+      } catch {
+        onError('올바른 wss:// 서버 주소를 입력하세요.');
+        return;
+      }
+      this.socket = ws;
+      let challenged = false;
+      let sent = false;
+      const timeout = window.setTimeout(() => ws.close(), index === 0 && addresses.length > 1 ? 3000 : 8000);
 
-    const scheduleReconnect = () => {
-      if (this.manualDisconnect || this.reconnectTimer !== null) return;
-      this.reconnectTimer = window.setTimeout(() => {
-        this.reconnectTimer = null;
-        if (!this.manualDisconnect) {
-          this.connect(signalingUrl, onStateChange, onIncomingRequest, onStatusList, onPresence);
-        }
-      }, 5000);
-    };
+      const registered = () => {
+        window.clearTimeout(timeout);
+        this.registered = true;
+        onError('');
+        onStateChange(true);
 
-    ws.onopen = () => {
-      ws.send(
-        JSON.stringify({
-          type: 'register',
-          deviceId: this.deviceInfo.deviceId,
-          deviceName: this.deviceInfo.deviceName,
-          os: this.deviceInfo.os,
-        }),
-      );
-      onStateChange(true);
-
-      if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
-      this.pingTimer = window.setInterval(() => {
-        if (ws.readyState === WebSocket.OPEN) {
-          ws.send(JSON.stringify({ type: 'ping' }));
-        }
-      }, 30000);
-    };
-
-    ws.onmessage = async (ev) => {
-      const msg = JSON.parse(ev.data);
-      if (msg.type === 'connect-request') {
-        const accept = () => {
-          ws.send(
-            JSON.stringify({
-              type: 'signal',
-              targetId: msg.fromId,
-              fromId: this.deviceInfo.deviceId,
-              payload: { kind: 'accepted' },
-            }),
-          );
-        };
-        const reject = () => {
-          ws.send(
-            JSON.stringify({
-              type: 'signal',
-              targetId: msg.fromId,
-              fromId: this.deviceInfo.deviceId,
-              payload: { kind: 'rejected' },
-            }),
-          );
-        };
-
-        // Auto-accept if the caller provided a valid trustToken
-        if (msg.trustToken) {
-          const trusted = await invoke<boolean>('verify_trusted_client', {
-            deviceId: msg.fromId,
-            trustToken: msg.trustToken,
-          }).catch(() => false);
-          if (trusted) {
-            accept();
-            return;
+        if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
+        this.pingTimer = window.setInterval(() => {
+          if (ws.readyState === WebSocket.OPEN) {
+            ws.send(JSON.stringify({ type: 'ping' }));
           }
-        }
-        onIncomingRequest(msg.fromId, msg.fromName, accept, reject);
-      } else if (msg.type === 'signal' && msg.payload?.sdp?.type === 'offer') {
-        await this.handleHostOffer(msg.fromId, msg.payload.sdp);
-      } else if (msg.type === 'signal' && msg.payload?.candidate) {
-        if (this.hostPc && this.hostPc.remoteDescription) {
-          await this.hostPc.addIceCandidate(msg.payload.candidate).catch(() => {});
-        } else {
-          this.hostPendingCandidates.push(msg.payload.candidate);
-        }
-      } else if (msg.type === 'relay-open' && msg.fromId) {
-        this.handleHostRelayOpen(msg.fromId as string);
-      } else if (msg.type === 'relay-data') {
-        const data = msg.isBinary ? base64ToBuf(msg.data) : msg.data;
-        if (this.relayBridgeWs?.readyState === WebSocket.OPEN) {
-          this.relayBridgeWs.send(data);
-        } else if (this.relayBridgeWs?.readyState === WebSocket.CONNECTING) {
-          this.relayPendingFromRemote.push(data);
-        }
-      } else if (msg.type === 'relay-close') {
-        this.relayBridgeWs?.close();
-        this.relayBridgeWs = null;
-      } else if (msg.type === 'wol-relay' && msg.macAddress) {
-        await invoke('send_wol', { macAddress: msg.macAddress }).catch(() => {});
-      } else if (msg.type === 'status-list' && msg.statuses && onStatusList) {
-        onStatusList(msg.statuses as Record<string, boolean>);
-      } else if (msg.type === 'presence' && msg.deviceId && onPresence) {
-        onPresence(msg.deviceId as string, Boolean(msg.online));
-      }
-    };
+        }, 30000);
+      };
 
-    ws.onclose = () => {
-      if (this.pingTimer !== null) {
-        window.clearInterval(this.pingTimer);
+      ws.onmessage = async (ev) => {
+        if (this.socket !== ws) return;
+        let msg;
+        try { msg = JSON.parse(ev.data); } catch { ws.close(); return; }
+        if (!msg) return;
+        if (!this.registered) {
+          if (!challenged && msg.type === 'challenge') {
+            challenged = true;
+            const { deviceId, deviceName, os } = this.deviceInfo;
+            try {
+              const proof = await invoke<string>('signaling_proof', { token, nonce: msg.nonce, deviceId, serverUrl: publicAddress });
+              if (this.socket !== ws || ws.readyState !== WebSocket.OPEN) return;
+              ws.send(JSON.stringify({ type: 'register', deviceId, deviceName, os, proof }));
+              sent = true;
+            } catch {
+              ws.close(4003, 'Signing failed');
+            }
+          } else if (sent && msg.type === 'registered' && msg.deviceId === this.deviceInfo.deviceId) {
+            registered();
+          } else ws.close();
+          return;
+        }
+        if (msg.type === 'connect-request') {
+          const accept = () => {
+            ws.send(
+              JSON.stringify({
+                type: 'signal',
+                targetId: msg.fromId,
+                fromId: this.deviceInfo.deviceId,
+                payload: { kind: 'accepted' },
+              }),
+            );
+          };
+          const reject = () => {
+            ws.send(
+              JSON.stringify({
+                type: 'signal',
+                targetId: msg.fromId,
+                fromId: this.deviceInfo.deviceId,
+                payload: { kind: 'rejected' },
+              }),
+            );
+          };
+
+          // Auto-accept if the caller provided a valid trustToken
+          if (msg.trustToken) {
+            const trusted = await invoke<boolean>('verify_trusted_client', {
+              deviceId: msg.fromId,
+              trustToken: msg.trustToken,
+            }).catch(() => false);
+            if (trusted) {
+              accept();
+              return;
+            }
+          }
+          onIncomingRequest(msg.fromId, msg.fromName, accept, reject);
+        } else if (msg.type === 'signal' && msg.payload?.sdp?.type === 'offer') {
+          await this.handleHostOffer(msg.fromId, msg.payload.sdp);
+        } else if (msg.type === 'signal' && msg.payload?.candidate) {
+          if (this.hostPc && this.hostPc.remoteDescription) {
+            await this.hostPc.addIceCandidate(msg.payload.candidate).catch(() => {});
+          } else {
+            this.hostPendingCandidates.push(msg.payload.candidate);
+          }
+        } else if (msg.type === 'relay-open' && msg.fromId) {
+          this.handleHostRelayOpen(msg.fromId as string);
+        } else if (msg.type === 'relay-data') {
+          const data = msg.isBinary ? base64ToBuf(msg.data) : msg.data;
+          if (this.relayBridgeWs?.readyState === WebSocket.OPEN) {
+            this.relayBridgeWs.send(data);
+          } else if (this.relayBridgeWs?.readyState === WebSocket.CONNECTING) {
+            this.relayPendingFromRemote.push(data);
+          }
+        } else if (msg.type === 'relay-close') {
+          this.relayBridgeWs?.close();
+          this.relayBridgeWs = null;
+        } else if (msg.type === 'wol-relay' && msg.macAddress) {
+          await invoke('send_wol', { macAddress: msg.macAddress }).catch(() => {});
+        } else if (msg.type === 'status-list' && msg.statuses && onStatusList) {
+          onStatusList(msg.statuses as Record<string, boolean>);
+        } else if (msg.type === 'presence' && msg.deviceId && onPresence) {
+          onPresence(msg.deviceId as string, Boolean(msg.online));
+        }
+      };
+
+      ws.onclose = (event) => {
+        window.clearTimeout(timeout);
+        if (ws !== this.socket) return;
+        const online = this.registered;
+        this.registered = false;
+        this.socket = null;
+        if (this.pingTimer !== null) window.clearInterval(this.pingTimer);
         this.pingTimer = null;
-      }
-      onStateChange(false);
-      scheduleReconnect();
+        onStateChange(false);
+        if (this.manualDisconnect) return;
+        if (event.code === 4003) {
+          onError('시그널링 인증에 실패했습니다. 접속 토큰을 확인하세요.');
+          return;
+        }
+        const next = !online && index + 1 < addresses.length;
+        index = next ? index + 1 : 0;
+        if (!next) onError(event.code === 4009 ? '동일 기기가 이미 연결되어 있습니다.' : '서버에 다시 연결하는 중입니다.');
+        this.reconnectTimer = window.setTimeout(() => {
+          this.reconnectTimer = null;
+          if (!this.manualDisconnect) attempt();
+        }, next ? 0 : event.code === 1013 ? 60000 : 5000);
+      };
     };
-    ws.onerror = () => {
-      onStateChange(false);
-    };
+    attempt();
   }
 
   private handleHostRelayOpen(remoteId: string) {
@@ -877,10 +930,11 @@ export class WanSignalingClient {
     this.localBridgeWs?.close();
     this.relayBridgeWs?.close();
     this.hostPc?.close();
-    this.ws?.close();
+    this.socket?.close();
+    this.registered = false;
     this.localBridgeWs = null;
     this.relayBridgeWs = null;
     this.hostPc = null;
-    this.ws = null;
+    this.socket = null;
   }
 }

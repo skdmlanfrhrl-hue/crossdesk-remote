@@ -5,6 +5,7 @@ mod protocol;
 mod saved_pcs_store;
 mod trusted_store;
 mod video_encoder;
+mod signaling;
 mod wol;
 
 use std::fs;
@@ -376,6 +377,9 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            signaling::signaling_proof,
+            signaling::save_signaling_token,
+            signaling::has_signaling_token,
             get_device_info,
             regenerate_pin,
             check_permissions,

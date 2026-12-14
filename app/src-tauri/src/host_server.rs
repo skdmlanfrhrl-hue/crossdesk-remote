@@ -252,6 +252,7 @@ async fn handle_client(
         )> = None;
         let mut fallback_mon: Option<xcap::Monitor> = None;
         let mut h264_enc: Option<H264ScreenEncoder> = None;
+        let mut encoder_settings = None;
 
         while capture_active.load(Ordering::SeqCst) && capture_host_running.load(Ordering::SeqCst) {
             let start = std::time::Instant::now();
@@ -274,6 +275,7 @@ async fn handle_client(
                     }
                 }
                 h264_enc = None;
+                encoder_settings = None;
                 capture_force_idr.store(true, Ordering::Relaxed);
                 active_mon_idx = Some(mon_idx);
             }
@@ -295,33 +297,48 @@ async fn handle_client(
                         last_hash = h;
                         skipped_count = 0;
 
+                        let mut send_jpeg = !h264_enabled;
                         if h264_enabled {
                             let (tw, th) = compute_even_target_size(latest.width, latest.height, mw);
-                            let needs_reinit = h264_enc
-                                .as_ref()
-                                .map(|e| e.dimensions() != (tw, th))
-                                .unwrap_or(true);
-                            if needs_reinit {
-                                let bps = if q >= 85 {
-                                    5_000_000
-                                } else if q >= 70 {
-                                    3_000_000
-                                } else {
-                                    1_500_000
+                            let bps = if q >= 85 {
+                                5_000_000
+                            } else if q >= 70 {
+                                3_000_000
+                            } else {
+                                1_500_000
+                            };
+                            let settings = (tw, th, bps, desired_fps);
+                            if encoder_settings != Some(settings) {
+                                h264_enc = match H264ScreenEncoder::new(tw, th, bps, desired_fps) {
+                                    Ok(encoder) => Some(encoder),
+                                    Err(error) => {
+                                        eprintln!("Falling back to JPEG: {error}");
+                                        None
+                                    }
                                 };
-                                h264_enc = H264ScreenEncoder::new(tw, th, bps, desired_fps).ok();
+                                encoder_settings = Some(settings);
                             }
-                            if let Some(ref mut enc) = h264_enc {
+                            if let Some(encoder) = &mut h264_enc {
                                 if force_key {
-                                    enc.force_keyframe();
+                                    encoder.force_keyframe();
                                 }
-                                if let Ok(Some(pkt)) =
-                                    enc.encode_rgba(&latest.raw, latest.width, latest.height)
-                                {
-                                    let _ = frame_tx.send(Some(pkt));
+                                match encoder.encode_rgba(&latest.raw, latest.width, latest.height) {
+                                    Ok(Some(packet)) => {
+                                        let _ = frame_tx.send(Some(packet));
+                                    }
+                                    Ok(None) => {}
+                                    Err(error) => {
+                                        eprintln!("Falling back to JPEG: {error}");
+                                        h264_enc = None;
+                                    }
                                 }
                             }
-                        } else if let Ok(jpeg) = encode_rgba_frame_to_jpeg(
+                            send_jpeg = h264_enc.is_none();
+                        } else {
+                            h264_enc = None;
+                            encoder_settings = None;
+                        }
+                        if send_jpeg && let Ok(jpeg) = encode_rgba_frame_to_jpeg(
                             &latest.raw,
                             latest.width,
                             latest.height,

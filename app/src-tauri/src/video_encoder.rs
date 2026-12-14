@@ -21,7 +21,7 @@ impl H264ScreenEncoder {
             .usage_type(UsageType::ScreenContentRealTime)
             .rate_control_mode(RateControlMode::Bitrate)
             .intra_frame_period(IntraFramePeriod::from_num_frames(fps as u32 * 2))
-            .skip_frames(false);
+            .skip_frames(true);
 
         let encoder = Encoder::with_api_config(OpenH264API::from_source(), config)
             .map_err(|e| format!("OpenH264 init failed: {e}"))?;
@@ -33,10 +33,6 @@ impl H264ScreenEncoder {
             yuv: YUVBuffer::new(w, h),
             rgba_scratch: Vec::with_capacity(w * h * 4),
         })
-    }
-
-    pub fn dimensions(&self) -> (u32, u32) {
-        (self.width as u32, self.height as u32)
     }
 
     pub fn force_keyframe(&mut self) {

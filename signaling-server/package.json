@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/server.ts",
+    "test": "npm run build && node --test test/*.test.mjs",
     "build": "tsc",
     "start": "node dist/server.js"
   },
