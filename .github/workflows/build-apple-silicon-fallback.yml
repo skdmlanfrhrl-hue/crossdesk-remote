@@ -1,0 +1,50 @@
+name: Build CrossDesk Apple Silicon release on Intel macOS
+
+on:
+  push:
+    branches: [codex/crossdesk-v042-apple-silicon]
+
+permissions:
+  contents: write
+
+jobs:
+  build-apple-silicon:
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b72c64a63fd49966b68a26679dcde3eb5a85f5ae
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - working-directory: app
+        run: npm ci
+
+      - name: Find the existing draft release
+        id: draft
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          release_id="$(gh api --paginate "repos/$GH_REPO/releases" --jq '.[] | select(.tag_name == "v0.4.2" and .draft and .target_commitish == "b72c64a63fd49966b68a26679dcde3eb5a85f5ae") | .id')"
+          [[ "$release_id" =~ ^[0-9]+$ ]]
+          printf 'id=%s\n' "$release_id" >> "$GITHUB_OUTPUT"
+
+      - name: Build signed Apple Silicon installer in the draft release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        with:
+          projectPath: app
+          args: --target aarch64-apple-darwin -- --locked
+          releaseId: ${{ steps.draft.outputs.id }}
+          tagName: v0.4.2
+          includeUpdaterJson: true
