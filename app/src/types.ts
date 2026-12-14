@@ -58,6 +58,7 @@ export type ConnectionMode = 'lan' | 'wan';
 
 export interface ActiveSession {
   mode: ConnectionMode;
+  transport?: 'p2p' | 'relay';
   remoteDeviceId: string;
   remoteName: string;
   remoteOs: string;

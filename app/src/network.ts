@@ -22,6 +22,7 @@ export interface ViewerCallbacks {
   onDownloadErr?: (message: string) => void;
   onMonitorChanged?: (index: number, width: number, height: number) => void;
   onPong?: (ts?: number) => void;
+  onPeerPhase?: (phase: 'approval' | 'connecting' | 'authenticating' | 'relay') => void;
 }
 
 interface AuthMeta {
@@ -185,6 +186,7 @@ export interface ConnectOptions {
   pin?: string;
   trustToken?: string;
   rememberDevice?: boolean;
+  signal?: AbortSignal;
 }
 
 export function connectLanDirect(
@@ -394,7 +396,11 @@ export class WanSignalingClient {
           return;
         }
         if (this.viewerProof) {
-          if (msg.type === 'connect-request') {
+          if (msg.type === 'status-list' && msg.statuses) {
+            onStatusList?.(msg.statuses as Record<string, boolean>);
+          } else if (msg.type === 'presence' && msg.deviceId) {
+            onPresence?.(msg.deviceId as string, Boolean(msg.online));
+          } else if (msg.type === 'connect-request') {
             ws.send(JSON.stringify({
               type: 'signal',
               targetId: msg.fromId,
@@ -615,6 +621,10 @@ export class WanSignalingClient {
     callbacks: ViewerCallbacks,
   ): Promise<ActiveSession> {
     return new Promise((resolve, reject) => {
+      if (options.signal?.aborted) {
+        reject(options.signal.reason);
+        return;
+      }
       const ws = this.ws;
       if (!ws || ws.readyState !== WebSocket.OPEN) {
         reject(new Error('시그널링 서버에 먼저 연결하세요.'));
@@ -625,7 +635,9 @@ export class WanSignalingClient {
       const dc = pc.createDataChannel('remote', { ordered: true });
       dc.binaryType = 'arraybuffer';
       let settled = false;
+      let closed = false;
       let usingRelay = false;
+      let peerAccepted = false;
       let p2pTimeout: number | null = null;
       let relayTimeout: number | null = null;
       const pendingCandidates: RTCIceCandidateInit[] = [];
@@ -649,7 +661,7 @@ export class WanSignalingClient {
       );
 
       const switchToRelay = () => {
-        if (settled || usingRelay) return;
+        if (settled || closed || usingRelay) return;
         usingRelay = true;
         if (p2pTimeout !== null) {
           window.clearTimeout(p2pTimeout);
@@ -657,12 +669,11 @@ export class WanSignalingClient {
         }
         dc.close();
         pc.close();
+        callbacks.onPeerPhase?.('relay');
         callbacks.onStatus('P2P 차단 환경 감지 — 릴레이 서버 경유 연결 중...');
         relayTimeout = window.setTimeout(() => {
           if (!settled) {
-            settled = true;
-            cleanup();
-            reject(
+            fail(
               new Error(
                 '릴레이 서버 응답 시간이 초과되었습니다. 양쪽 PC가 모두 최신 버전(v0.3.3+)인지 확인해 주세요.',
               ),
@@ -697,106 +708,105 @@ export class WanSignalingClient {
       };
 
       const onSignalMessage = async (ev: MessageEvent) => {
-        const msg = JSON.parse(ev.data);
-        if (msg.type === 'error' && msg.targetId === targetId) {
-          cleanup();
-          reject(new Error(msg.message));
-          return;
-        }
-        if (msg.type === 'relay-data' && msg.fromId === targetId && usingRelay) {
-          const payload = msg.isBinary ? base64ToBuf(msg.data) : msg.data;
-          handleIncomingPayload(
-            payload,
-            callbacks,
-            (meta) => {
-              if (!settled) {
-                settled = true;
-                if (relayTimeout !== null) {
-                  window.clearTimeout(relayTimeout);
-                  relayTimeout = null;
-                }
-                const sendRelayControl = (ctrl: Record<string, unknown>) => {
-                  if (ws.readyState === WebSocket.OPEN) {
-                    ws.send(
-                      JSON.stringify({
-                        type: 'relay-data',
-                        targetId,
-                        fromId: this.deviceInfo.deviceId,
-                        isBinary: false,
-                        data: JSON.stringify(ctrl),
-                      }),
-                    );
+        try {
+          const msg = JSON.parse(ev.data);
+          if (msg.type === 'error' && msg.targetId === targetId) {
+            fail(new Error(msg.message));
+            return;
+          }
+          if (msg.type === 'relay-data' && msg.fromId === targetId && usingRelay) {
+            const payload = msg.isBinary ? base64ToBuf(msg.data) : msg.data;
+            handleIncomingPayload(
+              payload,
+              callbacks,
+              (meta) => {
+                if (!settled) {
+                  settled = true;
+                  if (relayTimeout !== null) {
+                    window.clearTimeout(relayTimeout);
+                    relayTimeout = null;
                   }
-                };
-                // Use lighter stream preset over relay to avoid saturating free server bandwidth
-                sendRelayControl({ type: 'set-quality', maxWidth: 1280, quality: 60, fps: 12 });
-                resolve({
-                  mode: 'wan',
-                  remoteDeviceId: meta.deviceId,
-                  remoteName: meta.deviceName,
-                  remoteOs: meta.os,
-                  width: meta.width,
-                  height: meta.height,
-                  monitors: meta.monitors,
-                  macAddress: meta.macAddress,
-                  issuedTrustToken: meta.issuedTrustToken,
-                  sendControl: sendRelayControl,
-                  close: () => {
-                    h264Decoder.close();
-                    cleanup();
+                  const sendRelayControl = (ctrl: Record<string, unknown>) => {
                     if (ws.readyState === WebSocket.OPEN) {
                       ws.send(
                         JSON.stringify({
-                          type: 'relay-close',
+                          type: 'relay-data',
                           targetId,
                           fromId: this.deviceInfo.deviceId,
+                          isBinary: false,
+                          data: JSON.stringify(ctrl),
                         }),
                       );
                     }
-                  },
-                });
-              }
-            },
-            h264Decoder,
-          );
-          return;
-        }
-        if (msg.type === 'relay-close' && msg.fromId === targetId && usingRelay) {
-          cleanup();
-          if (settled) callbacks.onDisconnected();
-          return;
-        }
-        if (msg.type !== 'signal' || msg.fromId !== targetId) return;
+                  };
+                  // Use lighter stream preset over relay to avoid saturating free server bandwidth
+                  sendRelayControl({ type: 'set-quality', maxWidth: 1280, quality: 60, fps: 12 });
+                  resolve({
+                    mode: 'wan',
+                    transport: 'relay',
+                    remoteDeviceId: meta.deviceId,
+                    remoteName: meta.deviceName,
+                    remoteOs: meta.os,
+                    width: meta.width,
+                    height: meta.height,
+                    monitors: meta.monitors,
+                    macAddress: meta.macAddress,
+                    issuedTrustToken: meta.issuedTrustToken,
+                    sendControl: sendRelayControl,
+                    close: () => {
+                      closePeer();
+                    },
+                  });
+                }
+              },
+              h264Decoder,
+            );
+            return;
+          }
+          if (msg.type === 'relay-close' && msg.fromId === targetId && usingRelay) {
+            fail(new Error('원격 PC가 릴레이 연결을 종료했습니다.'));
+            return;
+          }
+          if (msg.type !== 'signal' || msg.fromId !== targetId) return;
 
-        if (msg.payload?.kind === 'rejected') {
-          cleanup();
-          reject(new Error('상대방이 연결을 거절했습니다.'));
-        } else if (msg.payload?.kind === 'accepted') {
-          callbacks.onStatus('WebRTC P2P 협상 중...');
-          if (p2pTimeout === null) {
-            p2pTimeout = window.setTimeout(() => switchToRelay(), 8000);
+          if (msg.payload?.kind === 'rejected') {
+            fail(new Error('상대방이 연결을 거절했습니다.'));
+          } else if (msg.payload?.kind === 'accepted') {
+            if (closed || usingRelay || settled || peerAccepted) return;
+            peerAccepted = true;
+            callbacks.onPeerPhase?.('connecting');
+            callbacks.onStatus('WebRTC P2P 협상 중...');
+            if (p2pTimeout === null) {
+              p2pTimeout = window.setTimeout(() => switchToRelay(), 8000);
+            }
+            const offer = await pc.createOffer();
+            await pc.setLocalDescription(offer);
+            if (closed || usingRelay || ws.readyState !== WebSocket.OPEN) return;
+            ws.send(
+              JSON.stringify({
+                type: 'signal',
+                targetId,
+                fromId: this.deviceInfo.deviceId,
+                payload: { sdp: offer },
+              }),
+            );
+          } else if (msg.payload?.sdp?.type === 'answer') {
+            await pc.setRemoteDescription(msg.payload.sdp);
+            for (const c of pendingCandidates) {
+              await pc.addIceCandidate(c).catch(() => {});
+            }
+            pendingCandidates.length = 0;
+          } else if (msg.payload?.candidate) {
+            if (pc.remoteDescription) {
+              await pc.addIceCandidate(msg.payload.candidate).catch(() => {});
+            } else {
+              pendingCandidates.push(msg.payload.candidate);
+            }
           }
-          const offer = await pc.createOffer();
-          await pc.setLocalDescription(offer);
-          ws.send(
-            JSON.stringify({
-              type: 'signal',
-              targetId,
-              fromId: this.deviceInfo.deviceId,
-              payload: { sdp: offer },
-            }),
-          );
-        } else if (msg.payload?.sdp?.type === 'answer') {
-          await pc.setRemoteDescription(msg.payload.sdp);
-          for (const c of pendingCandidates) {
-            await pc.addIceCandidate(c).catch(() => {});
-          }
-          pendingCandidates.length = 0;
-        } else if (msg.payload?.candidate) {
-          if (pc.remoteDescription) {
-            await pc.addIceCandidate(msg.payload.candidate).catch(() => {});
-          } else {
-            pendingCandidates.push(msg.payload.candidate);
+        } catch (error) {
+          if (!closed && !usingRelay) {
+            if (!settled && ws.readyState === WebSocket.OPEN) switchToRelay();
+            else fail(error instanceof Error ? error : new Error(String(error)));
           }
         }
       };
@@ -813,7 +823,40 @@ export class WanSignalingClient {
         ws.removeEventListener('message', onSignalMessage);
       };
 
+      const closePeer = () => {
+        if (closed) return;
+        closed = true;
+        cleanup();
+        ws.removeEventListener('close', onSocketClose);
+        options.signal?.removeEventListener('abort', onAbort);
+        dc.onclose = null;
+        dc.onmessage = null;
+        dc.onopen = null;
+        pc.onicecandidate = null;
+        pc.oniceconnectionstatechange = null;
+        dc.close();
+        pc.close();
+        h264Decoder.close();
+        if (usingRelay && ws.readyState === WebSocket.OPEN) {
+          ws.send(JSON.stringify({
+            type: 'relay-close', targetId, fromId: this.deviceInfo.deviceId,
+          }));
+        }
+      };
+      const fail = (error: Error) => {
+        if (closed) return;
+        closePeer();
+        if (settled) callbacks.onDisconnected();
+        else reject(error);
+      };
+      const onAbort = () => fail(new Error('연결 요청을 취소했습니다.'));
+      const onSocketClose = () => {
+        if (!settled || usingRelay) fail(new Error('시그널링 서버와 연결이 끊어졌습니다.'));
+      };
+
       ws.addEventListener('message', onSignalMessage);
+      ws.addEventListener('close', onSocketClose);
+      options.signal?.addEventListener('abort', onAbort, { once: true });
 
       pc.oniceconnectionstatechange = () => {
         if (pc.iceConnectionState === 'failed') {
@@ -835,11 +878,13 @@ export class WanSignalingClient {
       };
 
       dc.onopen = () => {
+        if (closed || usingRelay) return;
         if (p2pTimeout !== null) {
           window.clearTimeout(p2pTimeout);
           p2pTimeout = null;
         }
         callbacks.onStatus('WAN 인증 중...');
+        callbacks.onPeerPhase?.('authenticating');
         dc.send(
           JSON.stringify({
             type: 'auth',
@@ -863,6 +908,7 @@ export class WanSignalingClient {
               settled = true;
               resolve({
                 mode: 'wan',
+                transport: 'p2p',
                 remoteDeviceId: meta.deviceId,
                 remoteName: meta.deviceName,
                 remoteOs: meta.os,
@@ -877,10 +923,7 @@ export class WanSignalingClient {
                   }
                 },
                 close: () => {
-                  h264Decoder.close();
-                  cleanup();
-                  dc.close();
-                  pc.close();
+                  closePeer();
                 },
               });
             }
@@ -890,12 +933,12 @@ export class WanSignalingClient {
       };
 
       dc.onclose = () => {
-        cleanup();
-        if (settled) {
-          callbacks.onDisconnected();
-        }
+        if (usingRelay || closed) return;
+        if (!settled && ws.readyState === WebSocket.OPEN && peerAccepted) switchToRelay();
+        else if (settled || peerAccepted) fail(new Error('원격 PC와 연결이 끊어졌습니다.'));
       };
 
+      callbacks.onPeerPhase?.('approval');
       callbacks.onStatus(options.trustToken ? '등록된 기기 자동 연결 중...' : '상대방 승인 대기 중...');
       ws.send(
         JSON.stringify({

@@ -2,7 +2,13 @@ package org.crossdesk.client;
 
 import android.app.Activity;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
+import android.view.DisplayCutout;
+import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.webkit.JavascriptInterface;
 import android.webkit.WebResourceRequest;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebView;
@@ -15,15 +21,25 @@ import java.util.Collections;
 public final class MainActivity extends Activity {
     private static final String ASSET_HOST = "appassets.androidplatform.net";
     private WebView webView;
+    private FrameLayout content;
+    private boolean immersive;
 
     @Override public void onCreate(Bundle state) {
         super.onCreate(state);
         webView = new WebView(this);
-        FrameLayout content = new FrameLayout(this);
+        content = new FrameLayout(this);
         content.addView(webView, new FrameLayout.LayoutParams(-1, -1));
         content.setOnApplyWindowInsetsListener((view, insets) -> {
-            view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
-                insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            if (immersive) {
+                DisplayCutout cutout = Build.VERSION.SDK_INT >= 28 ? insets.getDisplayCutout() : null;
+                view.setPadding(cutout == null ? 0 : cutout.getSafeInsetLeft(),
+                    cutout == null ? 0 : cutout.getSafeInsetTop(),
+                    cutout == null ? 0 : cutout.getSafeInsetRight(),
+                    cutout == null ? 0 : cutout.getSafeInsetBottom());
+            } else {
+                view.setPadding(insets.getSystemWindowInsetLeft(), insets.getSystemWindowInsetTop(),
+                    insets.getSystemWindowInsetRight(), insets.getSystemWindowInsetBottom());
+            }
             return insets.consumeSystemWindowInsets();
         });
         setContentView(content);
@@ -51,7 +67,45 @@ public final class MainActivity extends Activity {
                 return new WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden", Collections.emptyMap(), null);
             }
         });
+        webView.addJavascriptInterface(new DisplayControls(), "CrossDeskDisplay");
+        webView.addJavascriptInterface(new CredentialStore(this), "CrossDeskVault");
         webView.loadUrl("https://" + ASSET_HOST + "/index.html");
+    }
+
+    public final class DisplayControls {
+        @JavascriptInterface
+        public void setImmersive(boolean enabled) {
+            runOnUiThread(() -> updateSystemBars(enabled));
+        }
+    }
+
+    private void updateSystemBars(boolean enabled) {
+        immersive = enabled;
+        View decor = getWindow().getDecorView();
+        if (Build.VERSION.SDK_INT >= 30) {
+            WindowInsetsController controller = getWindow().getInsetsController();
+            if (controller != null) {
+                if (enabled) {
+                    controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+                    controller.hide(WindowInsets.Type.systemBars());
+                } else {
+                    controller.show(WindowInsets.Type.systemBars());
+                }
+            }
+        } else {
+            decor.setSystemUiVisibility(enabled ? View.SYSTEM_UI_FLAG_FULLSCREEN
+                | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY : 0);
+        }
+        content.requestApplyInsets();
+    }
+
+    @Override public void onBackPressed() {
+        if (immersive) {
+            updateSystemBars(false);
+            webView.evaluateJavascript("window.dispatchEvent(new Event('crossdesk-exit-fullscreen'))", null);
+            return;
+        }
+        super.onBackPressed();
     }
 
     private static boolean isAssetUrl(Uri uri) {
