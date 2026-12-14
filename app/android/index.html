@@ -1,0 +1,33 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; connect-src wss:; img-src 'self' blob:; style-src 'self'; script-src 'self'">
+  <title>CrossDesk</title>
+</head>
+<body>
+  <main>
+    <h1>CrossDesk</h1>
+    <p id="status" role="status">연결할 서버와 PC 정보를 입력하세요.</p>
+    <form id="connection">
+      <label>시그널링 서버 주소<input id="address" type="url" required placeholder="wss://example.com" autocapitalize="none"></label>
+      <label>서버 접속 토큰<input id="token" type="password" required pattern="[0-9a-f]{64}" autocomplete="off"></label>
+      <label>상대방 기기 ID<input id="device" required autocomplete="off"></label>
+      <label>상대방 PIN<input id="pin" type="password" required inputmode="numeric" autocomplete="off"></label>
+      <button>PC 연결</button>
+    </form>
+    <section id="viewer" hidden aria-label="원격 화면">
+      <canvas id="screen"></canvas>
+      <div class="buttons">
+        <button id="right">우클릭</button><button id="up">위로 스크롤</button><button id="down">아래로 스크롤</button><button id="disconnect">연결 종료</button>
+      </div>
+      <form id="text-form">
+        <label>원격 PC에 입력할 텍스트<input id="remote-text" autocomplete="off"></label>
+        <button>붙여넣기</button>
+      </form>
+    </section>
+  </main>
+  <script type="module" src="./main.ts"></script>
+</body>
+</html>

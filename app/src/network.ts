@@ -311,7 +311,7 @@ export class WanSignalingClient {
   private reconnectTimer: number | null = null;
   private manualDisconnect = false;
 
-  constructor(deviceInfo: DeviceInfo) {
+  constructor(deviceInfo: DeviceInfo, private readonly viewerProof?: (nonce: string, deviceId: string) => Promise<string>) {
     this.deviceInfo = deviceInfo;
   }
 
@@ -379,7 +379,9 @@ export class WanSignalingClient {
             challenged = true;
             const { deviceId, deviceName, os } = this.deviceInfo;
             try {
-              const proof = await invoke<string>('signaling_proof', { token, nonce: msg.nonce, deviceId, serverUrl: publicAddress });
+              const proof = this.viewerProof
+                ? await this.viewerProof(msg.nonce, deviceId)
+                : await invoke<string>('signaling_proof', { token, nonce: msg.nonce, deviceId, serverUrl: publicAddress });
               if (this.socket !== ws || ws.readyState !== WebSocket.OPEN) return;
               ws.send(JSON.stringify({ type: 'register', deviceId, deviceName, os, proof }));
               sent = true;
@@ -391,6 +393,18 @@ export class WanSignalingClient {
           } else ws.close();
           return;
         }
+        if (this.viewerProof) {
+          if (msg.type === 'connect-request') {
+            ws.send(JSON.stringify({
+              type: 'signal',
+              targetId: msg.fromId,
+              fromId: this.deviceInfo.deviceId,
+              payload: { kind: 'rejected' },
+            }));
+          }
+          return;
+        }
+
         if (msg.type === 'connect-request') {
           const accept = () => {
             ws.send(
