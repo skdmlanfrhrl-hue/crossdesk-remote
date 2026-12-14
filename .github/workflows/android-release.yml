@@ -22,5 +22,5 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           sha256sum --check SHA256SUMS
-          gh release create android-v0.2.0 CrossDesk-Android-0.2.0.apk \
-            --verify-tag --latest=false --title "CrossDesk Android 0.2.0" --notes-file NOTES.md
+          gh release create android-v0.2.4 CrossDesk-Android-0.2.4.apk SHA256SUMS \
+            --verify-tag --latest=false --title "CrossDesk Android 0.2.4" --notes-file NOTES.md
