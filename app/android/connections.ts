@@ -75,7 +75,7 @@ export function setupConnections(view: {
     const data: unknown = JSON.parse(localStorage.getItem(savedKey) ?? '[]');
     if (Array.isArray(data)) {
       saved = data.filter(item => item && typeof item.endpoint === 'string' &&
-        (!item.endpoint || (normalizeSignalingUrl(item.endpoint) === item.endpoint && item.endpoint.startsWith('wss://'))) &&
+        (!item.endpoint || normalizeSignalingUrl(item.endpoint) === item.endpoint) &&
         typeof item.id === 'string' && idPattern.test(item.id) && typeof item.name === 'string').slice(0, 100);
     }
   } catch { /* Saved settings can be reset if damaged. */ }
@@ -289,8 +289,8 @@ export function setupConnections(view: {
       status.textContent = 'PC와 같은 Wi-Fi에 연결한 뒤 다시 시도하세요.';
       return;
     }
-    if (!lanOnly.checked && ((address.value.trim() && !endpoint.startsWith('wss://')) || (!endpoint && !canUseLan))) {
-      status.textContent = '외부망 연결에는 wss://로 시작하는 서버 주소를 입력하세요.';
+    if (!lanOnly.checked && ((address.value.trim() && !endpoint) || (!endpoint && !canUseLan))) {
+      status.textContent = '외부망 연결에는 Tailscale(ws://100.x.x.x:8787) 또는 wss:// 서버 주소를 입력하세요.';
       return;
     }
     const entered = lanOnly.checked ? '' : token.value.trim() || readServer(endpoint);
