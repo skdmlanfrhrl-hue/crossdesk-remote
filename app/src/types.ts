@@ -3,6 +3,7 @@ export interface DeviceInfo {
   deviceName: string;
   os: string;
   lanIp: string;
+  tailscaleIp?: string;
   macAddress?: string;
   hostPort: number;
   pin: string;

@@ -7,6 +7,7 @@ pub struct DeviceInfo {
     pub device_name: String,
     pub os: String,
     pub lan_ip: String,
+    pub tailscale_ip: Option<String>,
     pub mac_address: Option<String>,
     pub host_port: u16,
     pub pin: String,

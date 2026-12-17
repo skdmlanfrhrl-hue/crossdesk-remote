@@ -77,7 +77,38 @@ fn detect_device_name() -> String {
         .unwrap_or_else(|_| format!("CrossDesk-{}", current_os_name()))
 }
 
+fn is_tailscale_ipv4(ip: std::net::Ipv4Addr) -> bool {
+    let octets = ip.octets();
+    octets[0] == 100 && (64..=127).contains(&octets[1])
+}
+
+fn detect_tailscale_ip() -> Option<String> {
+    let interfaces = local_ip_address::list_afinet_netifas().ok()?;
+    for (_, ip) in interfaces {
+        if let std::net::IpAddr::V4(v4) = ip {
+            if is_tailscale_ipv4(v4) {
+                return Some(v4.to_string());
+            }
+        }
+    }
+    None
+}
+
 fn detect_lan_ip() -> String {
+    if let Ok(std::net::IpAddr::V4(v4)) = local_ip_address::local_ip() {
+        if !is_tailscale_ipv4(v4) {
+            return v4.to_string();
+        }
+    }
+    if let Ok(interfaces) = local_ip_address::list_afinet_netifas() {
+        for (_, ip) in interfaces {
+            if let std::net::IpAddr::V4(v4) = ip {
+                if v4.is_private() && !is_tailscale_ipv4(v4) {
+                    return v4.to_string();
+                }
+            }
+        }
+    }
     local_ip_address::local_ip()
         .map(|ip| ip.to_string())
         .unwrap_or_else(|_| "127.0.0.1".to_string())
@@ -99,6 +130,7 @@ fn get_device_info(state: State<'_, AppState>) -> DeviceInfo {
         device_name: state.device_name.clone(),
         os: current_os_name().to_string(),
         lan_ip: state.lan_ip.clone(),
+        tailscale_ip: detect_tailscale_ip(),
         mac_address: state.mac_address.clone(),
         host_port,
         pin,

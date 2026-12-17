@@ -5,11 +5,29 @@ export const AUTO_CONNECT_KEY = 'crossdesk_signaling_auto_v1';
 
 const LEGACY_RENDER_URL = 'wss://crossdesk-signaling.onrender.com/';
 
+function isPrivateOrTailscaleHost(hostname: string): boolean {
+  const host = hostname.toLowerCase();
+  if (['127.0.0.1', 'localhost', '[::1]'].includes(host)) return true;
+  if (host.endsWith('.ts.net')) return true;
+  const parts = host.split('.').map((p) => Number(p));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return false;
+  }
+  const [a, b] = parts;
+  // Tailscale CGNAT 100.64.0.0/10
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  // Private LAN IPv4: 10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16
+  if (a === 10) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
 export function normalizeSignalingUrl(value: string): string | null {
   try {
     const url = new URL(value.trim());
-    const loopback = ['127.0.0.1', 'localhost', '[::1]'].includes(url.hostname);
-    if ((url.protocol !== 'wss:' && !(url.protocol === 'ws:' && loopback)) ||
+    const allowPlainWs = isPrivateOrTailscaleHost(url.hostname);
+    if ((url.protocol !== 'wss:' && !(url.protocol === 'ws:' && allowPlainWs)) ||
         url.username || url.password || url.hash || url.search || url.href.length > 2048) {
       return null;
     }

@@ -1162,6 +1162,14 @@ export function App() {
                   {device.lanIp}:{device.hostPort} ({device.os})
                 </span>
               </div>
+              {device.tailscaleIp && (
+                <div>
+                  <span className="label">Tailscale IP</span>
+                  <span className="mono">
+                    {device.tailscaleIp} (ws://{device.tailscaleIp}:8787)
+                  </span>
+                </div>
+              )}
               {device.macAddress && (
                 <div>
                   <span className="label">MAC 주소</span>
@@ -1258,12 +1266,12 @@ export function App() {
         </section>
 
         <section className="card full-width">
-          <h2>외부망 연결 (WAN / WebRTC P2P + Relay)</h2>
+          <h2>외부망 연결 (Tailscale 메인 · WebRTC P2P + Relay)</h2>
           <label className="toggle-label">
             <input type="checkbox" checked={lanOnly} onChange={(event) => changeLanOnly(event.target.checked)} />
-            내부망만 사용
+            내부망(Wi-Fi)만 사용
           </label>
-          {lanOnly ? <p>같은 네트워크의 기기에 서버 주소나 토큰 없이 연결합니다.</p> : (
+          {lanOnly ? <p>같은 Wi-Fi의 기기에 서버 주소나 토큰 없이 바로 연결합니다.</p> : (
             <>
               <label>
                 <input type="checkbox" checked={rememberHome} onChange={(e) => {
@@ -1280,14 +1288,14 @@ export function App() {
                   value={signalingUrl}
                   onChange={(e) => setSignalingUrl(e.target.value)}
                   aria-label="시그널링 서버 주소"
-                  placeholder="시그널링 서버 주소 (wss://)"
+                  placeholder="Tailscale 시그널링 주소 (예: ws://100.x.x.x:8787 또는 wss://...)"
                 />
                 <input
                   type="text"
                   value={lanSignalingUrl}
                   onChange={(e) => setLanSignalingUrl(e.target.value)}
                   aria-label="내부망 서버 주소"
-                  placeholder="내부망 우선 주소 (선택)"
+                  placeholder="같은 Wi-Fi 우선 주소 (선택, 예: ws://192.168.45.99:8787)"
                 />
                 <input
                   type="password"

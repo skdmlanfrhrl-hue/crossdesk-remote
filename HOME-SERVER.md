@@ -1,5 +1,23 @@
 # CrossDesk 홈 시그널링 서버
 
+## 빠른 시작 (Tailscale 메인 + 같은 Wi-Fi 자동 연결, 권장)
+
+공유기 포트포워딩이나 Caddy/SSL 설정 없이 **Tailscale**로 외부망에서 연결하고, **같은 Wi-Fi**에서는 서버 없이 바로 연결하는 구성입니다.
+
+1. **Tailscale 설치**: Windows 메인 PC(`192.168.45.99`)와 Mac에 [Tailscale](https://tailscale.com/download)을 설치하고 같은 계정으로 로그인합니다. (CrossDesk 앱 **내 기기 -> Tailscale IP**에서도 `100.x.y.z` 주소를 바로 확인할 수 있습니다.)
+2. **Windows 메인 PC에서 서버 설치** (관리자 PowerShell):
+   ```powershell
+   .\scripts\install-tailscale-server.ps1 -LanAddress 192.168.45.99
+   ```
+   완료 시 출력되는 `ws://<Tailscale_IP>:8787`, `ws://192.168.45.99:8787`, 64자리 토큰을 복사합니다.
+3. **앱 연결**:
+   - **같은 Wi-Fi만 사용할 때**: `내부망(Wi-Fi)만 사용`을 켜두면 서버 주소/토큰 없이 **같은 Wi-Fi 기기 (LAN 자동 탐색)**에서 바로 연결됩니다.
+   - **외부망(Tailscale)도 함께 사용할 때**: `내부망(Wi-Fi)만 사용`을 끄고, 시그널링 서버 주소에 `ws://<Tailscale_IP>:8787`, 내부망 우선 주소에 `ws://192.168.45.99:8787`, 그리고 64자리 토큰을 입력합니다.
+
+---
+
+## 고급 구성 (Tailscale 없이 DDNS + Caddy + 포트포워딩)
+
 이 변경판의 서버와 앱을 함께 사용하세요. v0.4.0 앱은 새 인증 절차를 지원하지 않습니다. 서버 토큰은 접속할 모든 기기가 공유하며 원격 제어 PIN과 별개입니다. 토큰 소유자는 기기 등록과 중계 요청이 가능하므로 신뢰하는 기기에만 전달하세요.
 
 ## 1. 공유기와 Windows 준비
