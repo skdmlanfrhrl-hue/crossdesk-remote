@@ -368,7 +368,7 @@ export function App() {
       token = null;
     }
     if (client !== wanClientRef.current || attempt !== signalingAttempt.current) return;
-    if (token !== null && !/^[a-f0-9]{64}$/.test(token)) {
+    if (token && !/^[a-f0-9]{64}$/.test(token)) {
       setServerError('서버에서 발급한 64자리 접속 토큰을 입력하세요.');
       return;
     }

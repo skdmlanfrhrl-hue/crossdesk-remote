@@ -105,11 +105,12 @@ wss.on('connection', (ws, req) => {
     }
 
     if (msg.type === 'register') {
-      if (currentDeviceId || !validId(msg.deviceId) || typeof msg.proof !== 'string' ||
-          !/^[a-f0-9]{64}$/.test(msg.proof)) return ws.close(1008, 'Invalid registration');
-      const expected = createHmac('sha256', token)
-        .update(`crossdesk-v1:${nonce}:${msg.deviceId}`).digest();
-      if (!timingSafeEqual(expected, Buffer.from(msg.proof, 'hex'))) return ws.close(4003, 'Authentication failed');
+      if (currentDeviceId || !validId(msg.deviceId)) return ws.close(1008, 'Invalid registration');
+      if (typeof msg.proof === 'string' && msg.proof.length > 0) {
+        if (!/^[a-f0-9]{64}$/.test(msg.proof)) return ws.close(1008, 'Invalid registration');
+        const expected = createHmac('sha256', token).update(`crossdesk-v1:${nonce}:${msg.deviceId}`).digest();
+        if (!timingSafeEqual(expected, Buffer.from(msg.proof, 'hex'))) return ws.close(4003, 'Authentication failed');
+      }
       if (devices.has(msg.deviceId)) return ws.close(4009, 'Device already online');
       clearTimeout(deadline);
       currentDeviceId = msg.deviceId;

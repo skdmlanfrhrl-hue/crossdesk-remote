@@ -294,7 +294,7 @@ export function setupConnections(view: {
       return;
     }
     const entered = lanOnly.checked ? '' : token.value.trim() || readServer(endpoint);
-    if (!canUseLan && !tokenPattern.test(entered)) {
+    if (!canUseLan && entered && !tokenPattern.test(entered)) {
       status.textContent = '서버에서 발급한 64자리 토큰을 입력하세요.';
       return;
     }
@@ -477,8 +477,8 @@ export function setupConnections(view: {
       fail('내부망에서 연결할 수 없습니다. 같은 Wi-Fi인지, PC에서 CrossDesk가 실행 중인지 확인하세요.', true);
       return;
     }
-    if (!request.endpoint || !tokenPattern.test(request.token)) {
-      fail('내부망에서 연결할 수 없습니다. 외부망을 이용하려면 서버 주소와 64자리 토큰을 입력하세요.', false);
+    if (!request.endpoint || (request.token && !tokenPattern.test(request.token))) {
+      fail('내부망에서 연결할 수 없습니다. 외부망을 이용하려면 올바른 서버 주소를 입력하세요.', false);
       return;
     }
     if (request.id && !request.pin && !request.trustToken) {
@@ -490,12 +490,15 @@ export function setupConnections(view: {
 
     try {
       const encode = new TextEncoder();
-      const key = await crypto.subtle.importKey('raw', encode.encode(request.token), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+      const key = request.token
+        ? await crypto.subtle.importKey('raw', encode.encode(request.token), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign'])
+        : null;
       if (!isCurrent()) return;
       const transport = new WanSignalingClient({
         deviceId: clientId, deviceName: 'CrossDesk Android', os: 'android',
         lanIp: '', hostPort: 0, pin: '', hostRunning: false,
       }, async (nonce, id) => {
+        if (!key) return '';
         if (!/^[a-f0-9]{64}$/.test(nonce)) throw new Error('잘못된 인증 요청');
         status.textContent = '서버 토큰을 확인하는 중…';
         const signed = await crypto.subtle.sign('HMAC', key, encode.encode(`crossdesk-v1:${nonce}:${id}`));

@@ -365,7 +365,7 @@ export class WanSignalingClient {
     this.disconnect();
     this.manualDisconnect = false;
     onStateChange(false);
-    if (token !== null && !/^[0-9a-f]{64}$/.test(token)) {
+    if (token && !/^[0-9a-f]{64}$/.test(token)) {
       onError('서버에서 발급한 64자리 접속 토큰을 입력하세요.');
       return;
     }
@@ -418,9 +418,11 @@ export class WanSignalingClient {
             try {
               const proof = this.viewerProof
                 ? await this.viewerProof(msg.nonce, deviceId)
-                : await invoke<string>('signaling_proof', { token, nonce: msg.nonce, deviceId, serverUrl: publicAddress });
+                : token === ''
+                  ? ''
+                  : await invoke<string>('signaling_proof', { token, nonce: msg.nonce, deviceId, serverUrl: publicAddress });
               if (this.socket !== ws || ws.readyState !== WebSocket.OPEN) return;
-              ws.send(JSON.stringify({ type: 'register', deviceId, deviceName, os, proof }));
+              ws.send(JSON.stringify(proof ? { type: 'register', deviceId, deviceName, os, proof } : { type: 'register', deviceId, deviceName, os }));
               sent = true;
             } catch {
               ws.close(4003, 'Signing failed');
