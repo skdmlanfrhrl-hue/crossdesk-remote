@@ -17,7 +17,7 @@ import type {
   SavedPc,
   TrustedClientView,
 } from './types';
-import { AUTO_CONNECT_KEY, loadSignalingSettings, normalizeSignalingUrl, saveLanOnly, saveSignalingAddresses } from './signalingSettings';
+import { loadSignalingSettings, normalizeSignalingUrl, saveLanOnly, saveSignalingAddresses } from './signalingSettings';
 import './App.css';
 
 const LEGACY_SAVED_PCS_KEY = 'crossdesk_saved_pcs_v1';
@@ -60,9 +60,6 @@ export function App() {
   const lanOnlyRef = useRef(lanOnly);
   const [signalingUrl, setSignalingUrl] = useState(signalingSettings.url);
   const [lanSignalingUrl, setLanSignalingUrl] = useState(signalingSettings.lanUrl);
-  const [serverToken, setServerToken] = useState('');
-  const [rememberHome, setRememberHome] = useState(signalingSettings.autoConnect);
-  const rememberHomeRef = useRef(rememberHome);
   const signalingAttempt = useRef(0);
   const [serverError, setServerError] = useState('');
   const [wanConnected, setWanConnected] = useState(false);
@@ -356,46 +353,24 @@ export function App() {
     const url = normalizeSignalingUrl(signalingUrl);
     const lanUrl = lanSignalingUrl.trim() ? normalizeSignalingUrl(lanSignalingUrl) : '';
     if (!url || lanUrl === null) {
-      setServerError('시그널링 서버 주소를 wss:// 형식으로 입력하세요.');
+      setServerError('시그널링 서버 주소를 ws://100.x.x.x:8787 또는 wss:// 형식으로 입력하세요.');
       return;
     }
 
     const attempt = ++signalingAttempt.current;
-    let token: string | null = serverToken.trim();
     const client = wanClientRef.current ?? new WanSignalingClient(info);
     wanClientRef.current = client;
-    if (!token && rememberHome && await invoke<boolean>('has_signaling_token', { serverUrl: url }).catch(() => false)) {
-      token = null;
-    }
     if (client !== wanClientRef.current || attempt !== signalingAttempt.current) return;
-    if (token && !/^[a-f0-9]{64}$/.test(token)) {
-      setServerError('서버에서 발급한 64자리 접속 토큰을 입력하세요.');
-      return;
-    }
-    let persisted = false;
     client.connect(
       url,
       lanUrl,
-      token,
+      '',
       setServerError,
       (connected) => {
         setWanConnected(connected);
         if (!connected) setWanStatuses({});
         if (connected) {
           saveSignalingAddresses(localStorage, url, lanUrl);
-          if (!persisted && rememberHomeRef.current && token) {
-            persisted = true;
-            void invoke<boolean>('save_signaling_token', { serverUrl: url, token }).catch(() => false).then(ok => {
-              if (client !== wanClientRef.current || attempt !== signalingAttempt.current) return;
-              if (ok && rememberHomeRef.current) {
-                localStorage.setItem(AUTO_CONNECT_KEY, url);
-                setServerToken(current => current.trim() === token ? '' : current);
-              } else if (!ok && rememberHomeRef.current) {
-                setServerError('연결됐지만 운영체제에 토큰을 저장하지 못했습니다.');
-              }
-            });
-          }
-          if (token === null && rememberHomeRef.current) localStorage.setItem(AUTO_CONNECT_KEY, url);
           client.requestStatus(savedPcsRef.current.map((p) => p.deviceId));
         }
       },
@@ -420,7 +395,7 @@ export function App() {
       setWanStatuses({});
       setServerError('');
       setIncomingRequest(null);
-    } else if (rememberHome && signalingUrl) {
+    } else if (signalingUrl) {
       void connectWanSignaling(device);
     }
   };
@@ -1271,16 +1246,8 @@ export function App() {
             <input type="checkbox" checked={lanOnly} onChange={(event) => changeLanOnly(event.target.checked)} />
             내부망(Wi-Fi)만 사용
           </label>
-          {lanOnly ? <p>같은 Wi-Fi의 기기에 서버 주소나 토큰 없이 바로 연결합니다.</p> : (
+          {lanOnly ? <p>같은 Wi-Fi의 기기에 서버 주소 없이 바로 연결합니다.</p> : (
             <>
-              <label>
-                <input type="checkbox" checked={rememberHome} onChange={(e) => {
-                  rememberHomeRef.current = e.target.checked;
-                  setRememberHome(e.target.checked);
-                  if (!e.target.checked) localStorage.removeItem(AUTO_CONNECT_KEY);
-                }} />
-                운영체제에 서버 토큰 저장 및 자동 연결
-              </label>
               {serverError && <p role="alert">{serverError}</p>}
               <div className="wan-row">
                 <input
@@ -1288,7 +1255,7 @@ export function App() {
                   value={signalingUrl}
                   onChange={(e) => setSignalingUrl(e.target.value)}
                   aria-label="시그널링 서버 주소"
-                  placeholder="Tailscale 시그널링 주소 (예: ws://100.x.x.x:8787 또는 wss://...)"
+                  placeholder="Tailscale 시그널링 주소 (예: ws://100.82.123.8:8787)"
                 />
                 <input
                   type="text"
@@ -1296,13 +1263,6 @@ export function App() {
                   onChange={(e) => setLanSignalingUrl(e.target.value)}
                   aria-label="내부망 서버 주소"
                   placeholder="같은 Wi-Fi 우선 주소 (선택, 예: ws://192.168.45.99:8787)"
-                />
-                <input
-                  type="password"
-                  autoComplete="off"
-                  value={serverToken}
-                  onChange={(e) => setServerToken(e.target.value)}
-                  placeholder="서버 접속 토큰 (64자리)"
                 />
                 <button onClick={() => void connectWanSignaling(device)}>
                   {wanConnected ? '시그널링 재연결 (온라인)' : '시그널링 서버 연결'}

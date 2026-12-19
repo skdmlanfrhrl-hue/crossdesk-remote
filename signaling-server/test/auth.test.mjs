@@ -63,8 +63,12 @@ for (const type of ['ping','check-status','relay-open','wol-relay']) {
     assert.equal(await c.closed, 1008);
   });
 }
+test('allows tokenless register without proof', async () => {
+  const c = await connect();
+  c.send({type:'register', deviceId:'tokenless-a'});
+  assert.equal((await c.receive()).type, 'registered');
+});
 for (const [name,make,code] of [
-  ['missing proof', () => undefined, 1008],
   ['malformed proof', () => 'bad', 1008],
   ['wrong proof', () => '0'.repeat(64), 4003],
   ['other device', c => proof(c.nonce,'other'), 4003],

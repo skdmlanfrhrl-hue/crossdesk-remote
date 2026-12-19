@@ -2,6 +2,7 @@ const SERVER_URL_KEY = 'crossdesk_signaling_url_v1';
 const LAN_ONLY_KEY = 'crossdesk_lan_only_v1';
 const LAN_URL_KEY = 'crossdesk_signaling_lan_url_v1';
 export const AUTO_CONNECT_KEY = 'crossdesk_signaling_auto_v1';
+export const DEFAULT_SIGNALING_URL = 'ws://100.82.123.8:8787/';
 
 const LEGACY_RENDER_URL = 'wss://crossdesk-signaling.onrender.com/';
 
@@ -41,13 +42,14 @@ export function loadSignalingSettings(storage: Pick<Storage, 'getItem'>, develop
   const storedUrl = normalizeSignalingUrl(storage.getItem(SERVER_URL_KEY) ?? '');
   const url = storedUrl && storedUrl !== LEGACY_RENDER_URL
     ? storedUrl
-    : normalizeSignalingUrl(developmentUrl) ?? '';
+    : normalizeSignalingUrl(developmentUrl) ?? DEFAULT_SIGNALING_URL;
   const lanOnly = storage.getItem(LAN_ONLY_KEY);
+  const lanOnlyEnabled = lanOnly === null ? false : lanOnly === 'true';
   return {
     url,
-    lanOnly: lanOnly === null ? !url : lanOnly === 'true',
+    lanOnly: lanOnlyEnabled,
     lanUrl: normalizeSignalingUrl(storage.getItem(LAN_URL_KEY) ?? '') ?? '',
-    autoConnect: Boolean(url && storage.getItem(AUTO_CONNECT_KEY) === url),
+    autoConnect: !lanOnlyEnabled && Boolean(url),
   };
 }
 

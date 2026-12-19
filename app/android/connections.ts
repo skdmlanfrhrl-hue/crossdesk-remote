@@ -27,7 +27,6 @@ const vault = (window as Window & {
     remove: (key: string) => void;
   };
 }).CrossDeskVault;
-const serverCredential = (endpoint: string) => 'server:' + endpoint;
 const deviceCredential = (endpoint: string, id: string) => 'pc:' + endpoint + '|' + id;
 const lanCredential = (id: string) => 'lan:device|' + id;
 const legacyLanCredential = (endpoint: string, id: string) => 'lan:' + (endpoint || 'local') + '|' + id;
@@ -46,10 +45,8 @@ const form = get<HTMLFormElement>('connection');
 const lanOnly = get<HTMLInputElement>('lan-only');
 const serverSettings = get<HTMLFieldSetElement>('server-settings');
 const address = get<HTMLInputElement>('address');
-const token = get<HTMLInputElement>('token');
 const device = get<HTMLInputElement>('device');
 const pin = get<HTMLInputElement>('pin');
-const rememberServer = get<HTMLInputElement>('remember-server');
 const rememberDevice = get<HTMLInputElement>('remember-device');
 const connectButton = get<HTMLButtonElement>('connect');
 const cancelButton = get('cancel');
@@ -103,15 +100,10 @@ export function setupConnections(view: {
   address.value = settings.url;
   lanOnly.checked = settings.lanOnly;
   renderMode();
-  rememberServer.checked = Boolean(vault?.read(serverCredential(address.value)));
 
   function renderMode() {
     serverSettings.hidden = serverSettings.disabled = lanOnly.checked;
     refreshButton.hidden = lanOnly.checked;
-  }
-
-  function readServer(endpoint: string) {
-    return vault?.read(serverCredential(endpoint)) ?? '';
   }
 
   function persistPcs() {
@@ -125,7 +117,7 @@ export function setupConnections(view: {
     const lanTrust = localNetworkAvailable() && readLanCredential(endpoint, id);
     const wanTrust = !lanOnly.checked && vault?.read(deviceCredential(endpoint, id));
     rememberDevice.checked = Boolean(lanTrust || wanTrust);
-    if (lanTrust || (wanTrust && (token.value.trim() || readServer(endpoint)))) startFromForm();
+    if (lanTrust || wanTrust) startFromForm();
     else {
       status.textContent = 'PC의 PIN을 입력하고, 다음 연결에도 사용하려면 이 휴대폰 기억을 선택하세요.';
       pin.focus();
@@ -176,7 +168,7 @@ export function setupConnections(view: {
     const endpoint = normalizeSignalingUrl(address.value) ?? '';
     const items = visiblePcs();
     savedPanel.hidden = !!active || items.length === 0;
-    refreshButton.disabled = lanOnly.checked || !endpoint || !readServer(endpoint);
+    refreshButton.disabled = lanOnly.checked || !endpoint;
     for (const pc of items) {
       const row = document.createElement('div');
       row.className = 'saved-pc';
@@ -293,11 +285,6 @@ export function setupConnections(view: {
       status.textContent = '외부망 연결에는 Tailscale(ws://100.x.x.x:8787) 또는 wss:// 서버 주소를 입력하세요.';
       return;
     }
-    const entered = lanOnly.checked ? '' : token.value.trim() || readServer(endpoint);
-    if (!canUseLan && entered && !tokenPattern.test(entered)) {
-      status.textContent = '서버에서 발급한 64자리 토큰을 입력하세요.';
-      return;
-    }
     const id = device.value.trim();
     if (!idPattern.test(id)) {
       status.textContent = 'PC 앱에 표시된 기기 ID를 입력하세요.';
@@ -310,8 +297,8 @@ export function setupConnections(view: {
       status.textContent = 'PC 앱에 표시된 PIN을 입력하세요.';
       return;
     }
-    start({ endpoint, token: entered, lanOnly: lanOnly.checked, id, pin: enteredPin, trustToken, lanTrustToken,
-      rememberServer: rememberServer.checked, rememberDevice: rememberDevice.checked });
+    start({ endpoint, token: '', lanOnly: lanOnly.checked, id, pin: enteredPin, trustToken, lanTrustToken,
+      rememberDevice: rememberDevice.checked });
   }
 
   async function run(request: Request) {
@@ -519,13 +506,6 @@ export function setupConnections(view: {
         endpointOnline = request.endpoint;
         window.clearTimeout(timeout);
         saveSignalingAddresses(localStorage, request.endpoint, '');
-        if (request.rememberServer) {
-          if (!vault?.write(serverCredential(request.endpoint), request.token)) {
-            savedWarning = ' · 서버 토큰 저장 실패';
-          } else token.value = '';
-        } else if (request.rememberServer === false) {
-          vault?.remove(serverCredential(request.endpoint));
-        }
         const ids = saved.filter(pc => pc.endpoint === request.endpoint).map(pc => pc.id);
         transport.requestStatus(ids);
         if (!request.id) {
@@ -562,12 +542,11 @@ export function setupConnections(view: {
   function refresh() {
     if (lanOnly.checked) return;
     const endpoint = normalizeSignalingUrl(address.value);
-    const savedToken = endpoint ? readServer(endpoint) : '';
-    if (!endpoint || !savedToken) return;
+    if (!endpoint) return;
     const ids = saved.filter(pc => pc.endpoint === endpoint).map(pc => pc.id);
     if (endpointOnline === endpoint && client) {
       client.requestStatus(ids);
-    } else start({ endpoint, token: savedToken });
+    } else start({ endpoint, token: '' });
   }
 
   form.addEventListener('submit', event => { event.preventDefault(); startFromForm(); });
@@ -581,14 +560,6 @@ export function setupConnections(view: {
     renderMode();
   });
   address.addEventListener('change', () => {
-    const endpoint = normalizeSignalingUrl(address.value);
-    token.value = '';
-    rememberServer.checked = Boolean(endpoint && readServer(endpoint));
-    renderSaved();
-  });
-  rememberServer.addEventListener('change', () => {
-    const endpoint = normalizeSignalingUrl(address.value);
-    if (endpoint && !rememberServer.checked) vault?.remove(serverCredential(endpoint));
     renderSaved();
   });
   window.addEventListener('offline', () => {
@@ -619,6 +590,6 @@ export function setupConnections(view: {
   });
   renderSaved();
   if (localNetworkAvailable()) scanNearby();
-  else if (!savedPanel.hidden && rememberServer.checked) refresh();
+  else if (!savedPanel.hidden && !lanOnly.checked) refresh();
   return { disconnect: () => finish('연결을 종료했습니다.'), recoverScreen: () => recoverScreen(true) };
 }

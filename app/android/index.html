@@ -24,10 +24,8 @@
     <form id="connection">
       <label class="check"><input id="lan-only" type="checkbox"> 내부망만 사용</label>
       <fieldset id="server-settings">
-        <legend>외부망 연결</legend>
-        <label>시그널링 서버 주소<input id="address" type="url" placeholder="ws://100.x.x.x:8787 또는 wss://..." autocapitalize="none"></label>
-        <label>서버 접속 토큰<input id="token" type="password" pattern="[0-9a-f]{64}" autocomplete="off"></label>
-        <label class="check"><input id="remember-server" type="checkbox"> 이 서버 토큰을 기기에 저장</label>
+        <legend>외부망 연결 (Tailscale)</legend>
+        <label>시그널링 서버 주소<input id="address" type="url" placeholder="ws://100.82.123.8:8787" autocapitalize="none"></label>
       </fieldset>
       <label>상대방 기기 ID<input id="device" required autocomplete="off"></label>
       <label>상대방 PIN<input id="pin" type="password" inputmode="numeric" autocomplete="off"></label>
