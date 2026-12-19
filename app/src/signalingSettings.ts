@@ -5,6 +5,8 @@ export const AUTO_CONNECT_KEY = 'crossdesk_signaling_auto_v1';
 export const DEFAULT_SIGNALING_URL = 'ws://100.82.123.8:8787/';
 
 const LEGACY_RENDER_URL = 'wss://crossdesk-signaling.onrender.com/';
+const isLegacyTunnelUrl = (value: string) =>
+  value === LEGACY_RENDER_URL || /trycloudflare\.com|crossgamja\.iptime\.org/i.test(value);
 
 function isPrivateOrTailscaleHost(hostname: string): boolean {
   const host = hostname.toLowerCase();
@@ -40,7 +42,7 @@ export function normalizeSignalingUrl(value: string): string | null {
 
 export function loadSignalingSettings(storage: Pick<Storage, 'getItem'>, developmentUrl = '') {
   const storedUrl = normalizeSignalingUrl(storage.getItem(SERVER_URL_KEY) ?? '');
-  const url = storedUrl && storedUrl !== LEGACY_RENDER_URL
+  const url = storedUrl && !isLegacyTunnelUrl(storedUrl)
     ? storedUrl
     : normalizeSignalingUrl(developmentUrl) ?? DEFAULT_SIGNALING_URL;
   const lanOnly = storage.getItem(LAN_ONLY_KEY);
