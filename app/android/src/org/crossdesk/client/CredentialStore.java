@@ -40,8 +40,10 @@ public final class CredentialStore {
 
     private boolean validName(String name) {
         return name != null && name.length() <= 2200 &&
-            (name.startsWith("server:wss://") || name.startsWith("pc:wss://")
-                || name.startsWith("lan:wss://") || name.startsWith("lan:local|") || name.startsWith("lan:device|"));
+            (name.startsWith("server:wss://") || name.startsWith("server:ws://")
+                || name.startsWith("pc:wss://") || name.startsWith("pc:ws://")
+                || name.startsWith("lan:wss://") || name.startsWith("lan:ws://")
+                || name.startsWith("lan:local|") || name.startsWith("lan:device|"));
     }
 
     @JavascriptInterface

@@ -372,7 +372,7 @@ export class WanSignalingClient {
     const publicAddress = normalizeSignalingUrl(signalingUrl);
     const localAddress = lanUrl ? normalizeSignalingUrl(lanUrl) : '';
     if (!publicAddress || localAddress === null) {
-      onError('올바른 wss:// 서버 주소를 입력하세요.');
+      onError('올바른 시그널링 서버 주소(ws://100.x.x.x:8787 또는 wss://...)를 입력하세요.');
       return;
     }
     const addresses = localAddress && localAddress !== publicAddress
@@ -383,8 +383,8 @@ export class WanSignalingClient {
       let ws: WebSocket;
       try {
         ws = new WebSocket(addresses[index]);
-      } catch {
-        onError('올바른 wss:// 서버 주소를 입력하세요.');
+      } catch (err) {
+        onError(`시그널링 연결 실패: ${err instanceof Error ? err.message : '올바른 서버 주소를 확인하세요.'}`);
         return;
       }
       this.socket = ws;
